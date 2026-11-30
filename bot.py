@@ -354,10 +354,10 @@ def load_duty_rates_sync():
       cid = str(r[0]).strip()
       emp = str(r[1]).strip()
       rates = {
-          "Пультовая": parse_kzt(r[2]) if len(r) > 2 and str(r[2]).strip() else 50000.0,
-          "Дежурство": parse_kzt(r[3]) if len(r) > 3 and str(r[3]).strip() else 25000.0,
-          "Пропись света": parse_kzt(r[4]) if len(r) > 4 and str(r[4]).strip() else 15000.0,
-          "Стейджмен": parse_kzt(r[5]) if len(r) > 5 and str(r[5]).strip() else 10000.0,
+          "Пультовая": parse_kzt(r[2]) if len(r) > 2 and str(r[2]).strip() else ,
+          "Дежурство": parse_kzt(r[3]) if len(r) > 3 and str(r[3]).strip() else ,
+          "Пропись света": parse_kzt(r[4]) if len(r) > 4 and str(r[4]).strip() else ,
+          "Стейджмен": parse_kzt(r[5]) if len(r) > 5 and str(r[5]).strip() else ,
       }
       if cid:
         duty_rates_cache[cid] = rates
