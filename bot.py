@@ -352,6 +352,30 @@ def get_chat_id_by_emp_sync(emp_name: str) -> str:
   return ""
 
 
+def get_worked_hours_sync(emp_name: str, uid: int | str, target_period: str) -> float:
+  """Считает отработанные часы за период напрямую из листа «Смены»."""
+  try:
+    ws = spreadsheet.worksheet("Смены")
+    rows = ws.get_all_values()[1:]
+    cid_str = str(uid).strip()
+    emp_low = str(emp_name).strip().lower()
+    total_h = 0.0
+    for r in rows:
+      if len(r) < 7:
+        continue
+      row_period = str(r[2]).strip()
+      if row_period != target_period:
+        continue
+      row_emp = str(r[3]).strip().lower()
+      row_cid = str(r[9]).strip() if len(r) > 9 else ""
+      if (cid_str and row_cid == cid_str) or (emp_low and row_emp == emp_low):
+        total_h += parse_kzt(r[6])
+    return round(total_h, 2)
+  except Exception as e:
+    print(f"Worked hours lookup error: {e}")
+    return 0.0
+
+
 def get_or_create_duty_sheet():
   try:
     return spreadsheet.worksheet("Ставки дежурств")
@@ -626,10 +650,11 @@ def log_shift_start_sync(shift_id: str, date_str: str, emp: str, start_dt: datet
     ws = spreadsheet.worksheet("Смены")
     period = get_pay_period_from_str(date_str)
     cid_str = str(chat_id).strip() if chat_id else get_chat_id_by_emp_sync(emp)
+    cid_val = int(cid_str) if cid_str.isdigit() else cid_str
     ws.append_row(
         [
             shift_id, date_str, period, emp,
-            start_dt.strftime("%H:%M"), "—", 0, comment, "В работе", cid_str,
+            start_dt.strftime("%H:%M"), "—", 0, comment, "В работе", cid_val,
         ],
         value_input_option="USER_ENTERED",
     )
@@ -637,7 +662,14 @@ def log_shift_start_sync(shift_id: str, date_str: str, emp: str, start_dt: datet
     print(f"Shift start log error: {e}")
 
 
-def log_shift_end_sync(shift_id: str, end_dt: datetime, hours_worked: float, auto: bool = False, custom_status: str = None):
+def log_shift_end_sync(
+    shift_id: str,
+    end_dt: datetime,
+    hours_worked: float,
+    auto: bool = False,
+    custom_status: str = None,
+    shift_data: dict = None,
+):
   try:
     ws = spreadsheet.worksheet("Смены")
     rows = ws.get_all_values()
@@ -653,6 +685,24 @@ def log_shift_end_sync(shift_id: str, end_dt: datetime, hours_worked: float, aut
             value_input_option="USER_ENTERED",
         )
         return
+
+    # Страховка: если строка старта не попала в таблицу, дописываем завершённую смену целиком
+    if shift_data:
+      date_str = shift_data.get("date", end_dt.strftime("%d.%m.%Y"))
+      period = get_pay_period_from_str(date_str)
+      emp = shift_data.get("emp", "Сотрудник")
+      start_str = shift_data["start"].strftime("%H:%M") if shift_data.get("start") else "—"
+      comment = shift_data.get("comment", "")
+      raw_cid = str(shift_data.get("uid") or get_chat_id_by_emp_sync(emp)).strip()
+      cid_val = int(raw_cid) if raw_cid.isdigit() else raw_cid
+      ws.append_row(
+          [
+              shift_id, date_str, period, emp,
+              start_str, end_dt.strftime("%H:%M"),
+              h_val, comment, status, cid_val,
+          ],
+          value_input_option="USER_ENTERED",
+      )
   except Exception as e:
     print(f"Shift end log error: {e}")
 
@@ -666,11 +716,12 @@ def log_full_completed_shift_sync(shift_id: str, date_str: str, emp: str, start_
     dur = max(timedelta(0), end_dt - start_dt)
     hours_worked = round(dur.total_seconds() / 3600.0, 2)
     cid_str = str(chat_id).strip() if chat_id else get_chat_id_by_emp_sync(emp)
+    cid_val = int(cid_str) if cid_str.isdigit() else cid_str
     ws.append_row(
         [
             shift_id, date_str, period, emp,
             start_dt.strftime("%H:%M"), end_dt.strftime("%H:%M"),
-            hours_worked, comment, "Завершена", cid_str,
+            hours_worked, comment, "Завершена", cid_val,
         ],
         value_input_option="USER_ENTERED",
     )
@@ -749,6 +800,7 @@ def add_operation_sync(
   tx = tx_id or f"TX-{random.randint(10000, 99999)}"
   period = get_pay_period_from_str(calc_date)
   cid_str = str(chat_id).strip() if chat_id else get_chat_id_by_emp_sync(employee)
+  cid_val = int(cid_str) if cid_str.isdigit() else cid_str
 
   next_row = len(ws.get_all_values()) + 1
   taxi_val = amount if category == "Такси" else 0
@@ -766,7 +818,7 @@ def add_operation_sync(
       [
           tx, calc_date, period, employee, taxi_val, meals_val, other_val,
           f"=E{next_row}+F{next_row}+G{next_row}", status, check_cell,
-          cid_str, file_hash,
+          cid_val, file_hash,
       ],
       value_input_option="USER_ENTERED",
   )
@@ -1004,7 +1056,6 @@ async def cmd_start(m: types.Message, state: FSMContext):
   name = await get_emp(m.from_user)
   cur_period = get_pay_period(now_astana())
 
-  # При запуске у Главного Админа и Управляющих открывается Управление, а личное свёрнуто
   if is_staff_lead(uid):
     staff_personal_expanded.discard(uid)
     await render_control_panel(m, uid, send_reply_kb=True)
@@ -1100,10 +1151,13 @@ async def msg_balance(m: types.Message):
   wait = await m.answer("⏳ Загружаю данные...")
   uid = m.from_user.id
   name = await get_emp(m.from_user)
-  debts, items = await asyncio.to_thread(get_debts_sync, name, uid)
-  team_members = await asyncio.to_thread(get_all_team_members_sync)
-  hrs = next((h for k, _, h in team_members if k.lower() == name.lower()), 0.0)
   cur_period = get_pay_period(now_astana())
+
+  # Считаем отработанные часы напрямую из листа «Смены»
+  (debts, items), hrs = await asyncio.gather(
+      asyncio.to_thread(get_debts_sync, name, uid),
+      asyncio.to_thread(get_worked_hours_sync, name, uid, cur_period),
+  )
 
   # Отображение сумм строго только для Главного Админа (ID из .env)
   if not is_admin(uid):
@@ -1169,7 +1223,7 @@ async def finish_shift(
   h_int, m_int = int(dur.total_seconds() // 3600), int((dur.total_seconds() % 3600) // 60)
 
   status = "Автозакрытие" if auto else (f"Завершена ({closed_by})" if closed_by else "Завершена")
-  await asyncio.to_thread(log_shift_end_sync, shift["id"], end_dt, hours_float, auto, status)
+  await asyncio.to_thread(log_shift_end_sync, shift["id"], end_dt, hours_float, auto, status, shift)
 
   already_credited_blocks = int(shift.get("meals_credited", 0))
   completed_blocks = int(hours_float // SHIFT_INTERVAL_H)
@@ -1731,33 +1785,16 @@ async def cb_retro_decision(c: types.CallbackQuery):
     shift_id = f"SH-{random.randint(10000, 99999)}"
 
     elapsed_h = max(0, (now - start_time).total_seconds()) / 3600.0
-    completed_blocks = int(elapsed_h // SHIFT_INTERVAL_H)
-    next_check = start_time + timedelta(hours=(completed_blocks + 1) * SHIFT_INTERVAL_H)
+    need_confirm = elapsed_h >= SHIFT_INTERVAL_H
+    next_check = (now + timedelta(hours=SHIFT_INTERVAL_H)) if need_confirm else (start_time + timedelta(hours=SHIFT_INTERVAL_H))
 
-    meal_text = ""
-    if completed_blocks > 0:
-      for b in range(1, completed_blocks + 1):
-        milestone_h = b * SHIFT_INTERVAL_H
-        if is_admin(req["uid"]):
-          await asyncio.to_thread(
-              add_admin_cash_entry_sync,
-              req["date"], "Расход без чека", "Питание", 0.0, MEAL_AMOUNT,
-              f"Обеденные админа ({milestone_h} ч. смены, {req['comment']})", None,
-          )
-        else:
-          await asyncio.to_thread(
-              add_operation_sync,
-              req["date"], "Обеденные", MEAL_AMOUNT, req["emp"],
-              f"Обеденные ({milestone_h} ч. смены, старт задним числом, {req['comment']})", "К возмещению",
-              chat_id=req["uid"],
-          )
-      meal_text = f"\n🍔 <b>Обеденные начислены ({completed_blocks} × 6 ч.)</b>"
-
+    # Обеденные НЕ начисляются автоматически при одобрении старта задним числом;
+    # если прошло >= 6 ч., запрашиваем подтверждение продления в течение 5 часов.
     active_shifts[req["uid"]] = {
         "id": shift_id, "date": req["date"], "start": start_time, "emp": req["emp"],
         "comment": req["comment"], "next_check": next_check,
-        "waiting": False, "prompt_at": None,
-        "meals_credited": completed_blocks,
+        "waiting": need_confirm, "prompt_at": (now if need_confirm else None),
+        "meals_credited": 0,
         "uid": req["uid"],
     }
     await asyncio.to_thread(log_shift_start_sync, shift_id, req["date"], req["emp"], start_time, req["comment"], req["uid"])
@@ -1774,9 +1811,23 @@ async def cb_retro_decision(c: types.CallbackQuery):
     try:
       await bot.send_message(
           req["uid"],
-          f"✅ <b>Старт смены задним числом одобрен ({actor_name})!</b>\n📅 {req['date']} в {start_time.strftime('%H:%M')}{meal_text}",
+          f"✅ <b>Старт смены задним числом одобрен ({actor_name})!</b>\n📅 {req['date']} в {start_time.strftime('%H:%M')}",
           reply_markup=main_kb(req["uid"]), parse_mode="HTML",
       )
+      if need_confirm:
+        deadline_str = (now + timedelta(hours=SHIFT_TIMEOUT_H)).strftime("%H:%M")
+        kb_ext = IMarkup(inline_keyboard=[
+            [IBtn(text=f"🟢 Продолжаю работать (+{SHIFT_INTERVAL_H} ч)", callback_data="shift_extend")],
+            [IBtn(text="🔴 Завершить смену", callback_data="shift_end_inline")],
+        ])
+        await bot.send_message(
+            req["uid"],
+            f"⏰ <b>С момента старта прошло {elapsed_h:.1f} ч.!</b>\n"
+            f"Подтвердите продление смены в течение <b>{SHIFT_TIMEOUT_H} часов</b> (до <b>{deadline_str}</b>), "
+            f"чтобы начислились обеденные.\n"
+            f"<i>При непродлении в течение 5 часов смена закроется автоматически без начисления обеденных.</i>",
+            reply_markup=kb_ext, parse_mode="HTML",
+        )
     except Exception:
       pass
 
