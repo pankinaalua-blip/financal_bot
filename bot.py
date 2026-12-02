@@ -201,35 +201,72 @@ def fmt_kzt(val: float | int) -> str:
 
 
 def parse_single_time(text: str, base_date: date) -> datetime | None:
+  """Распознаёт время с точностью до минуты ('15 28', '15:28', '15.28', '1528', '15ч 28м', '6')."""
   cleaned = text.strip().lower()
-  cleaned = re.sub(r"\b(в|с|от|со)\b", " ", cleaned)
-  cleaned = re.sub(r"(\d)\s*(ч|час|часов|часа|утра|вечера|дня|ночи)\b", r"\1", cleaned)
+  if "назад" in cleaned:
+    return None
 
-  m = re.search(r"\b(\d{1,2})[:.](\d{2})\b", cleaned)
+  cleaned = re.sub(r"\b(в|с|от|со)\b", " ", cleaned)
+  cleaned = re.sub(
+      r"(\d)\s*(?:ч|час|часов|часа|утра|вечера|дня|ночи)\b", r"\1 ", cleaned
+  )
+  cleaned = re.sub(r"(\d)\s*(?:м|мин|минут|минуты)\b", r"\1", cleaned)
+  cleaned = re.sub(r"\s+", " ", cleaned).strip()
+
+  # 1. Часы и минуты через двоеточие, точку, запятую или пробел: '15 28', '15:28', '15.28', '9 05'
+  m = re.search(r"\b(\d{1,2})[:.,\s]+(\d{1,2})\b", cleaned)
   if m:
     h, mn = int(m.group(1)), int(m.group(2))
     if 0 <= h <= 23 and 0 <= mn <= 59:
-      return datetime(base_date.year, base_date.month, base_date.day, h, mn, 0, tzinfo=TZ_ASTANA)
+      return datetime(
+          base_date.year,
+          base_date.month,
+          base_date.day,
+          h,
+          mn,
+          0,
+          tzinfo=TZ_ASTANA,
+      )
+    return None
 
+  # 2. Слитный 4-значный формат: '1528', '0905'
   m4 = re.search(r"\b(\d{2})(\d{2})\b", cleaned)
   if m4:
     h, mn = int(m4.group(1)), int(m4.group(2))
     if 0 <= h <= 23 and 0 <= mn <= 59:
-      return datetime(base_date.year, base_date.month, base_date.day, h, mn, 0, tzinfo=TZ_ASTANA)
+      return datetime(
+          base_date.year,
+          base_date.month,
+          base_date.day,
+          h,
+          mn,
+          0,
+          tzinfo=TZ_ASTANA,
+      )
+    return None
 
+  # 3. Только часы: '6', '15' -> 06:00, 15:00
   mh = re.search(r"\b(\d{1,2})\b", cleaned)
-  if mh and "назад" not in cleaned:
+  if mh:
     h = int(mh.group(1))
     if 0 <= h <= 23:
-      return datetime(base_date.year, base_date.month, base_date.day, h, 0, 0, tzinfo=TZ_ASTANA)
+      return datetime(
+          base_date.year,
+          base_date.month,
+          base_date.day,
+          h,
+          0,
+          0,
+          tzinfo=TZ_ASTANA,
+      )
 
   return None
 
 
 def parse_time_range(text: str, base_date: date) -> tuple[datetime | None, datetime | None]:
+  """Распознаёт интервалы с точностью до минуты ('с 15 28 до 19 45', 'с 6 до 19', '06:30 - 19:15')."""
   cleaned = text.strip().lower()
   cleaned = re.sub(r"\b(с|от|со)\b", " ", cleaned)
-  cleaned = re.sub(r"(\d)\s*(ч|час|часов|часа|утра|вечера|дня|ночи)\b", r"\1", cleaned)
   parts = re.split(r"\s*(?:до|по|-|—|–)\s*", cleaned.strip())
   parts = [p.strip() for p in parts if p.strip()]
   if len(parts) < 2:
@@ -2907,7 +2944,7 @@ async def cb_universal_date_picked(c: types.CallbackQuery, state: FSMContext):
     kb = IMarkup(inline_keyboard=[[IBtn(text="❌ Отмена", callback_data="cancel_fsm_action")]])
     await c.message.edit_text(
         f"📅 Дата: <b>{label}</b>\n\n🕒 <b>Во сколько фактически началась смена?</b>\n"
-        f"<blockquote>Пример: <code>06:00</code> или <code>с 6</code></blockquote>",
+        f"<blockquote>Пример: <code>15:28</code>, <code>15 28</code> или <code>с 6</code></blockquote>",
         reply_markup=kb, parse_mode="HTML",
     )
 
