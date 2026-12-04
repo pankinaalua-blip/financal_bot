@@ -3,18 +3,20 @@ import base64
 import calendar
 from datetime import date, datetime, timedelta
 import hashlib
+import html
 import io
 import json
 import os
 import random
 import re
 import socket
+import threading
 import urllib.request
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.exceptions import TelegramNetworkError
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -33,7 +35,7 @@ from google.genai import types as genai_types
 import gspread
 
 # =====================================================================
-# 1. КОНФИГУРАЦИЯ И РАЗГРАНИЧЕНИЕ ПРАВ (.ENV И /disa2026)
+# 1. КОНФИГУРАЦИЯ И РАЗГРАНИЧЕНИЕ ПРАВ (.ENV И /login)
 # =====================================================================
 
 load_dotenv()
@@ -99,18 +101,24 @@ gc = gspread.service_account(
     ],
 )
 spreadsheet = gc.open_by_key(SPREADSHEET_ID)
+sheets_lock = threading.Lock()
 
-managers = set()                    # Доступ к управлению сменами (/disa2026 или роль в таблице)
-staff_personal_expanded = set()     # ID руководителей, у которых сейчас открыто «Личное меню»
+managers = set()                    # Управляющие из таблицы
+manual_managers = set()             # Управляющие, вошедшие по паролю (/login, /manager)
+staff_personal_expanded = set()     # ID руководителей, у которых открыто «Личное меню»
 emp_cache = {}
 duty_rates_cache = {}               # {uid_or_name: {"Пультовая": float, ...}}
 active_shifts = {}
 pending_receipt_batches = {}        # {batch_id: {"uid": ..., "emp": ..., "items": [...], "as_personal": bool}}
+pending_cash_confirmations = {}     # {cid: {"date": ..., "text": ...}}
 media_group_buffers = {}
 media_group_tasks = {}
+fast_expense_mg_dates = {}          # {mg_id: date_str}
 pending_shifts = {}
 pending_meal_requests = {}
 pending_duties = {}
+pending_tx_refs = {}                # {tx_id: [(chat_id, msg_id), ...]}
+scheduler_sent_cache = set()
 waiting_reqs = set()
 last_gemini_error = ""
 
@@ -142,6 +150,50 @@ class Form(StatesGroup):
   fast_expense = State()
   custom_payout = State()
   advance_amount = State()
+
+
+def h(val) -> str:
+  """Безопасное экранирование HTML для Telegram."""
+  return html.escape(str(val if val is not None else ""), quote=False)
+
+
+def emp_hash(name: str) -> str:
+  return hashlib.md5(name.strip().lower().encode("utf-8")).hexdigest()[:10]
+
+
+def sanitize_sheet_text(val: str) -> str:
+  """Удаляет переносы строк и кавычки для безопасной записи в формулы Sheets."""
+  return re.sub(r"[\r\n]+", " ", str(val or "")).replace('"', "«").strip()
+
+
+def escape_formula_prefix(val: str) -> str:
+  s = sanitize_sheet_text(val)
+  if s.startswith(("=", "+", "-", "@")):
+    return f"'{s}"
+  return s
+
+
+def next_free_row(ws) -> int:
+  """Определяет реальную следующую свободную строку по всей ширине листа."""
+  return len(ws.get_all_values()) + 1
+
+
+async def safe_edit_text(msg: types.Message, text: str, **kwargs):
+  try:
+    return await msg.edit_text(text, **kwargs)
+  except TelegramBadRequest as e:
+    if "message is not modified" in str(e).lower():
+      return msg
+    raise
+
+
+async def safe_edit_reply_markup(msg: types.Message, **kwargs):
+  try:
+    return await msg.edit_reply_markup(**kwargs)
+  except TelegramBadRequest as e:
+    if "message is not modified" in str(e).lower():
+      return msg
+    raise
 
 
 def now_astana() -> datetime:
@@ -176,7 +228,7 @@ def is_admin(uid: int) -> bool:
 
 
 def is_staff_lead(uid: int) -> bool:
-  return uid in ENV_ADMIN_IDS or uid in managers
+  return uid in ENV_ADMIN_IDS or uid in managers or uid in manual_managers
 
 
 def is_personal_mode(uid: int) -> bool:
@@ -188,11 +240,43 @@ def is_personal_mode(uid: int) -> bool:
 def parse_kzt(val: str | float | int) -> float:
   if isinstance(val, (int, float)):
     return float(val)
+  s = str(val or "").strip().replace("\u00a0", " ")
+  s = re.sub(r"(?<=\d)\s+(?=\d)", "", s).replace(",", ".")
+  m = re.search(r"-?\d+(?:\.\d+)?", s)
+  if not m:
+    return 0.0
   try:
-    cleaned = re.sub(r"[^\d.-]", "", str(val).replace(",", "."))
-    return float(cleaned) if cleaned and cleaned not in ("-", ".", "-.") else 0.0
+    return float(m.group(0))
   except ValueError:
     return 0.0
+
+
+def extract_leading_amount_and_note(text: str, default_note: str = "") -> tuple[float, str]:
+  """Извлекает сумму в начале или конце строки и остальной текст как комментарий."""
+  raw = text.strip()
+  m = re.match(r"^\s*(\d[\d\s]*(?:[.,]\d+)?)\s*(?:тг\.?|тенге|₸|т\b\.?)?\s*(.*)$", raw, flags=re.IGNORECASE)
+  if m:
+    num_str = re.sub(r"\s+", "", m.group(1)).replace(",", ".")
+    try:
+      amt = float(num_str)
+    except ValueError:
+      amt = 0.0
+    if amt > 0:
+      note = m.group(2).strip(" -—:;,.") or default_note
+      return amt, note
+
+  m_end = re.match(r"^(.*?)\s+(\d[\d\s]*(?:[.,]\d+)?)\s*(?:тг\.?|тенге|₸|т\b\.?)?\s*$", raw, flags=re.IGNORECASE)
+  if m_end:
+    num_str = re.sub(r"\s+", "", m_end.group(2)).replace(",", ".")
+    try:
+      amt = float(num_str)
+    except ValueError:
+      amt = 0.0
+    if amt > 0:
+      note = m_end.group(1).strip(" -—:;,.") or default_note
+      return amt, note
+
+  return 0.0, raw or default_note
 
 
 def fmt_kzt(val: float | int) -> str:
@@ -201,70 +285,57 @@ def fmt_kzt(val: float | int) -> str:
 
 
 def parse_single_time(text: str, base_date: date) -> datetime | None:
-  """Распознаёт время с точностью до минуты ('15 28', '15:28', '15.28', '1528', '15ч 28м', '6')."""
+  """Распознаёт время ('15 28', '15:28', '15.28', '1528', '8 вечера', '6 утра')."""
   cleaned = text.strip().lower()
   if "назад" in cleaned:
     return None
 
-  cleaned = re.sub(r"\b(в|с|от|со)\b", " ", cleaned)
+  is_evening = bool(re.search(r"\bвечера\b", cleaned))
+  is_day = bool(re.search(r"\bдня\b", cleaned))
+  is_night = bool(re.search(r"\bночи\b", cleaned))
+
+  cleaned = re.sub(r"\b(в|с|от|со|до|по)\b", " ", cleaned)
   cleaned = re.sub(
       r"(\d)\s*(?:ч|час|часов|часа|утра|вечера|дня|ночи)\b", r"\1 ", cleaned
   )
+  cleaned = re.sub(r"\b(?:утра|вечера|дня|ночи)\b", " ", cleaned)
   cleaned = re.sub(r"(\d)\s*(?:м|мин|минут|минуты)\b", r"\1", cleaned)
   cleaned = re.sub(r"\s+", " ", cleaned).strip()
 
-  # 1. Часы и минуты через двоеточие, точку, запятую или пробел: '15 28', '15:28', '15.28', '9 05'
+  def apply_daypart(hour: int) -> int:
+    if is_evening and 1 <= hour <= 11:
+      return hour + 12
+    if is_day and 1 <= hour <= 5:
+      return hour + 12
+    if is_night and hour == 12:
+      return 0
+    return hour
+
   m = re.search(r"\b(\d{1,2})[:.,\s]+(\d{1,2})\b", cleaned)
   if m:
-    h, mn = int(m.group(1)), int(m.group(2))
-    if 0 <= h <= 23 and 0 <= mn <= 59:
-      return datetime(
-          base_date.year,
-          base_date.month,
-          base_date.day,
-          h,
-          mn,
-          0,
-          tzinfo=TZ_ASTANA,
-      )
+    h_val, mn = apply_daypart(int(m.group(1))), int(m.group(2))
+    if 0 <= h_val <= 23 and 0 <= mn <= 59:
+      return datetime(base_date.year, base_date.month, base_date.day, h_val, mn, 0, tzinfo=TZ_ASTANA)
     return None
 
-  # 2. Слитный 4-значный формат: '1528', '0905'
   m4 = re.search(r"\b(\d{2})(\d{2})\b", cleaned)
   if m4:
-    h, mn = int(m4.group(1)), int(m4.group(2))
-    if 0 <= h <= 23 and 0 <= mn <= 59:
-      return datetime(
-          base_date.year,
-          base_date.month,
-          base_date.day,
-          h,
-          mn,
-          0,
-          tzinfo=TZ_ASTANA,
-      )
+    h_val, mn = apply_daypart(int(m4.group(1))), int(m4.group(2))
+    if 0 <= h_val <= 23 and 0 <= mn <= 59:
+      return datetime(base_date.year, base_date.month, base_date.day, h_val, mn, 0, tzinfo=TZ_ASTANA)
     return None
 
-  # 3. Только часы: '6', '15' -> 06:00, 15:00
   mh = re.search(r"\b(\d{1,2})\b", cleaned)
   if mh:
-    h = int(mh.group(1))
-    if 0 <= h <= 23:
-      return datetime(
-          base_date.year,
-          base_date.month,
-          base_date.day,
-          h,
-          0,
-          0,
-          tzinfo=TZ_ASTANA,
-      )
+    h_val = apply_daypart(int(mh.group(1)))
+    if 0 <= h_val <= 23:
+      return datetime(base_date.year, base_date.month, base_date.day, h_val, 0, 0, tzinfo=TZ_ASTANA)
 
   return None
 
 
 def parse_time_range(text: str, base_date: date) -> tuple[datetime | None, datetime | None]:
-  """Распознаёт интервалы с точностью до минуты ('с 15 28 до 19 45', 'с 6 до 19', '06:30 - 19:15')."""
+  """Распознаёт интервалы с переходом через полночь ('22:00 - 04:00', 'с 21 до 3', '06:30 - 19:15')."""
   cleaned = text.strip().lower()
   cleaned = re.sub(r"\b(с|от|со)\b", " ", cleaned)
   parts = re.split(r"\s*(?:до|по|-|—|–)\s*", cleaned.strip())
@@ -274,19 +345,20 @@ def parse_time_range(text: str, base_date: date) -> tuple[datetime | None, datet
 
   start_dt = parse_single_time(parts[0], base_date)
   end_dt = parse_single_time(parts[1], base_date)
-  if not start_dt or not end_dt:
+  if not start_dt or not end_dt or end_dt == start_dt:
     return None, None
 
-  if end_dt <= start_dt:
+  if end_dt < start_dt:
     end_dt += timedelta(days=1)
+
   return start_dt, end_dt
 
 
 def is_night_ride(receipt_time: str) -> bool:
   match = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", str(receipt_time or ""))
   if match:
-    h = int(match.group(1))
-    return h >= 22 or h < 7
+    hour = int(match.group(1))
+    return hour >= 22 or hour < 7
   now = now_astana()
   return now.hour >= 22 or now.hour < 7
 
@@ -326,24 +398,24 @@ async def download_document_bytes(doc: types.Document, retries: int = 3) -> byte
 # =====================================================================
 
 
-async def ask_gemini_direct_rest(img_bytes: bytes, prompt: str) -> dict | None:
-  b64 = base64.b64encode(img_bytes).decode("utf-8")
-  url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_KEY}"
+async def ask_gemini_direct_rest(raw_bytes: bytes, prompt: str, mime_type: str = "image/jpeg") -> dict | None:
+  b64 = base64.b64encode(raw_bytes).decode("utf-8")
+  url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={GEMINI_KEY}"
   payload = {
       "contents": [{
           "parts": [
-              {"inline_data": {"mime_type": "image/jpeg", "data": b64}},
+              {"inline_data": {"mime_type": mime_type, "data": b64}},
               {"text": prompt},
           ]
       }],
       "generationConfig": {
           "responseMimeType": "application/json",
-          "temperature": 0.1,
       },
   }
   try:
-    async with aiohttp.ClientSession() as session:
-      async with session.post(url, json=payload, timeout=30) as resp:
+    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+      async with session.post(url, json=payload) as resp:
         if resp.status == 200:
           data = await resp.json()
           txt = data["candidates"][0]["content"]["parts"][0]["text"]
@@ -355,13 +427,17 @@ async def ask_gemini_direct_rest(img_bytes: bytes, prompt: str) -> dict | None:
   return None
 
 
-async def ask_gemini(contents, raw_bytes: bytes = None, prompt_str: str = "") -> dict | None:
+async def ask_gemini(
+    contents,
+    raw_bytes: bytes = None,
+    prompt_str: str = "",
+    mime_type: str = "image/jpeg",
+) -> dict | None:
   global last_gemini_error
   last_gemini_error = ""
-  models = ["gemini-3.8-flash", "gemini-3.0-flash"]
+  models = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash-lite"]
   cfg = genai_types.GenerateContentConfig(
       response_mime_type="application/json",
-      temperature=0.1,
   )
   for m in models:
     try:
@@ -381,7 +457,7 @@ async def ask_gemini(contents, raw_bytes: bytes = None, prompt_str: str = "") ->
       print(f"❌ SDK Gemini Error: {last_gemini_error}")
 
   if raw_bytes and prompt_str:
-    res = await ask_gemini_direct_rest(raw_bytes, prompt_str)
+    res = await ask_gemini_direct_rest(raw_bytes, prompt_str, mime_type=mime_type)
     if res:
       return res
   return None
@@ -390,7 +466,7 @@ async def ask_gemini(contents, raw_bytes: bytes = None, prompt_str: str = "") ->
 def upload_to_drive_sync(file_bytes: bytes, filename: str, mime_type: str = "image/jpeg") -> str | None:
   try:
     creds = gc.auth
-    if not creds.token:
+    if not creds.valid:
       from google.auth.transport.requests import Request
       creds.refresh(Request())
 
@@ -452,28 +528,43 @@ def get_chat_id_by_emp_sync(emp_name: str) -> str:
   return ""
 
 
-def get_worked_hours_sync(emp_name: str, uid: int | str, target_period: str) -> tuple[float, int]:
+def build_hours_map_sync(target_period: str) -> tuple[dict[str, tuple[float, int]], dict[str, tuple[float, int]]]:
+  by_cid: dict[str, list] = {}
+  by_name: dict[str, list] = {}
   try:
     ws = spreadsheet.worksheet("Смены")
     rows = ws.get_all_values()[1:]
-    cid_str = str(uid).strip()
-    emp_low = str(emp_name).strip().lower()
-    total_h = 0.0
-    shifts_cnt = 0
     for r in rows:
-      if len(r) < 7:
-        continue
-      if str(r[2]).strip() != target_period:
+      if len(r) < 7 or str(r[2]).strip() != target_period:
         continue
       row_emp = str(r[3]).strip().lower()
+      hrs = parse_kzt(r[6])
       row_cid = str(r[9]).strip() if len(r) > 9 else ""
-      if (cid_str and row_cid == cid_str) or (emp_low and row_emp == emp_low):
-        total_h += parse_kzt(r[6])
-        shifts_cnt += 1
-    return round(total_h, 2), shifts_cnt
+      if row_cid:
+        cur = by_cid.setdefault(row_cid, [0.0, 0])
+        cur[0] += hrs
+        cur[1] += 1
+      if row_emp:
+        cur_n = by_name.setdefault(row_emp, [0.0, 0])
+        cur_n[0] += hrs
+        cur_n[1] += 1
   except Exception as e:
-    print(f"Worked hours lookup error: {e}")
-    return 0.0, 0
+    print(f"Build hours map error: {e}")
+  return (
+      {k: (round(v[0], 2), v[1]) for k, v in by_cid.items()},
+      {k: (round(v[0], 2), v[1]) for k, v in by_name.items()},
+  )
+
+
+def get_worked_hours_sync(emp_name: str, uid: int | str, target_period: str) -> tuple[float, int]:
+  by_cid, by_name = build_hours_map_sync(target_period)
+  cid_str = str(uid).strip()
+  emp_low = str(emp_name).strip().lower()
+  if cid_str and cid_str in by_cid:
+    return by_cid[cid_str]
+  if emp_low and emp_low in by_name:
+    return by_name[emp_low]
+  return 0.0, 0
 
 
 def get_or_create_duty_sheet():
@@ -523,49 +614,50 @@ def get_employee_duty_rate(uid: int | str, emp_name: str, role_name: str) -> flo
 
 
 def save_employee_duty_rate_sync(uid: int | str, emp_name: str, role_name: str, new_rate: float):
-  try:
-    ws = get_or_create_duty_sheet()
-    rows = ws.get_all_values()
-    cid = str(uid).strip()
-    cid_val = int(cid) if cid.isdigit() else cid
-    emp_clean = str(emp_name).strip()
-    role_col_map = {"Пультовая": 3, "Дежурство": 4, "Пропись света": 5, "Стейджмен": 6}
-    col_idx = role_col_map.get(role_name)
-    if not col_idx:
-      return
+  with sheets_lock:
+    try:
+      ws = get_or_create_duty_sheet()
+      rows = ws.get_all_values()
+      cid = str(uid).strip()
+      cid_val = int(cid) if cid.isdigit() else cid
+      emp_clean = str(emp_name).strip()
+      role_col_map = {"Пультовая": 3, "Дежурство": 4, "Пропись света": 5, "Стейджмен": 6}
+      col_idx = role_col_map.get(role_name)
+      if not col_idx:
+        return
 
-    target_row_idx = None
-    for idx, r in enumerate(rows[1:], start=2):
-      r_cid = str(r[0]).strip() if len(r) > 0 else ""
-      r_emp = str(r[1]).strip().lower() if len(r) > 1 else ""
-      if (cid and r_cid == cid) or (emp_clean and r_emp == emp_clean.lower()):
-        target_row_idx = idx
-        break
+      target_row_idx = None
+      for idx, r in enumerate(rows[1:], start=2):
+        r_cid = str(r[0]).strip() if len(r) > 0 else ""
+        r_emp = str(r[1]).strip().lower() if len(r) > 1 else ""
+        if (cid and r_cid == cid) or (emp_clean and r_emp == emp_clean.lower()):
+          target_row_idx = idx
+          break
 
-    if target_row_idx:
-      ws.update_cell(target_row_idx, col_idx, new_rate)
+      if target_row_idx:
+        ws.update_cell(target_row_idx, col_idx, new_rate)
+        if cid:
+          ws.update_cell(target_row_idx, 1, cid_val)
+      else:
+        new_row = [
+            cid_val,
+            emp_clean,
+            new_rate if role_name == "Пультовая" else DEFAULT_DUTY_RATES["Пультовая"],
+            new_rate if role_name == "Дежурство" else DEFAULT_DUTY_RATES["Дежурство"],
+            new_rate if role_name == "Пропись света" else DEFAULT_DUTY_RATES["Пропись света"],
+            new_rate if role_name == "Стейджмен" else DEFAULT_DUTY_RATES["Стейджмен"],
+        ]
+        next_r = len(rows) + 1
+        ws.update(f"A{next_r}:F{next_r}", [new_row], value_input_option="USER_ENTERED")
+
+      current = dict(duty_rates_cache.get(cid) or duty_rates_cache.get(emp_clean.lower()) or DEFAULT_DUTY_RATES)
+      current[role_name] = new_rate
       if cid:
-        ws.update_cell(target_row_idx, 1, cid_val)
-    else:
-      new_row = [
-          cid_val,
-          emp_clean,
-          new_rate if role_name == "Пультовая" else DEFAULT_DUTY_RATES["Пультовая"],
-          new_rate if role_name == "Дежурство" else DEFAULT_DUTY_RATES["Дежурство"],
-          new_rate if role_name == "Пропись света" else DEFAULT_DUTY_RATES["Пропись света"],
-          new_rate if role_name == "Стейджмен" else DEFAULT_DUTY_RATES["Стейджмен"],
-      ]
-      next_r = len(ws.col_values(2)) + 1
-      ws.update(f"A{next_r}:F{next_r}", [new_row], value_input_option="USER_ENTERED")
-
-    current = dict(duty_rates_cache.get(cid) or duty_rates_cache.get(emp_clean.lower()) or DEFAULT_DUTY_RATES)
-    current[role_name] = new_rate
-    if cid:
-      duty_rates_cache[cid] = current
-    if emp_clean:
-      duty_rates_cache[emp_clean.lower()] = current
-  except Exception as e:
-    print(f"Save duty rate error: {e}")
+        duty_rates_cache[cid] = current
+      if emp_clean:
+        duty_rates_cache[emp_clean.lower()] = current
+    except Exception as e:
+      print(f"Save duty rate error: {e}")
 
 
 def check_duplicate_receipt_sync(
@@ -616,57 +708,195 @@ def check_duplicate_receipt_sync(
 
 
 def sync_roles_and_formulas():
+  with sheets_lock:
+    try:
+      ws_op = spreadsheet.worksheet("Операции")
+      op_headers = ws_op.row_values(1)
+      if len(op_headers) < 12 or not op_headers[11].strip():
+        ws_op.update_cell(1, 12, "Хэш чека")
+
+      ws_pay = spreadsheet.worksheet("Выплаты команде")
+      pay_rows = ws_pay.get_all_values()
+      ws_ref = spreadsheet.worksheet("Справочники")
+      ref_rows = ws_ref.get_all_records()
+
+      mgr_names = set()
+      mgr_cids = set()
+      cur_period = get_pay_period(now_astana())
+      batch_data = []
+      emp_cache.clear()
+
+      for idx, row in enumerate(pay_rows[1:], start=2):
+        if not row or not row[0].strip():
+          continue
+        name = row[0].strip()
+        role = row[1].strip().lower() if len(row) > 1 else ""
+        row_cid = str(row[11]).strip() if len(row) > 11 else ""
+        if any(w in role for w in ["управл", "менедж", "manager"]):
+          mgr_names.add(name.lower())
+          if row_cid.isdigit():
+            mgr_cids.add(int(row_cid))
+
+        cid_fallback = row_cid if row_cid.isdigit() else f'"{sanitize_sheet_text(row_cid)}"'
+        batch_data.append({
+            "range": f"D{idx}:L{idx}",
+            "values": [[
+                f'=IF(L{idx}<>""; SUMIFS(Операции!H:H; Операции!K:K; L{idx}; Операции!I:I; "К возмещению"); SUMIFS(Операции!H:H; Операции!D:D; A{idx}; Операции!I:I; "К возмещению"))',
+                f'=IF(L{idx}<>""; SUMIFS(Операции!E:E; Операции!K:K; L{idx}; Операции!C:C; J{idx}; Операции!I:I; "К возмещению"); SUMIFS(Операции!E:E; Операции!D:D; A{idx}; Операции!C:C; J{idx}; Операции!I:I; "К возмещению"))',
+                f'=IF(L{idx}<>""; SUMIFS(Операции!F:F; Операции!K:K; L{idx}; Операции!C:C; J{idx}; Операции!I:I; "К возмещению"); SUMIFS(Операции!F:F; Операции!D:D; A{idx}; Операции!C:C; J{idx}; Операции!I:I; "К возмещению"))',
+                f'=IF(L{idx}<>""; SUMIFS(Операции!G:G; Операции!K:K; L{idx}; Операции!C:C; J{idx}; Операции!I:I; "К возмещению"); SUMIFS(Операции!G:G; Операции!D:D; A{idx}; Операции!C:C; J{idx}; Операции!I:I; "К возмещению"))',
+                f"=E{idx}+F{idx}+G{idx}",
+                f'=IF(L{idx}<>""; SUMIFS(Операции!H:H; Операции!K:K; L{idx}; Операции!I:I; "Выплачено"); SUMIFS(Операции!H:H; Операции!D:D; A{idx}; Операции!I:I; "Выплачено"))',
+                cur_period,
+                f'=IF(L{idx}<>""; SUMIFS(\'Смены\'!G:G; \'Смены\'!J:J; L{idx}; \'Смены\'!C:C; J{idx}); SUMIFS(\'Смены\'!G:G; \'Смены\'!D:D; A{idx}; \'Смены\'!C:C; J{idx}))',
+                f'=IFERROR(VLOOKUP(A{idx}; \'Справочники\'!A:C; 3; FALSE); {cid_fallback})',
+            ]],
+        })
+
+      if batch_data:
+        ws_pay.batch_update(batch_data, value_input_option="USER_ENTERED")
+
+      for r in ref_rows:
+        r_name = str(r.get("Имя", "")).strip().lower()
+        cid = str(r.get("Chat ID", "")).strip()
+        if cid.isdigit() and r_name in mgr_names:
+          mgr_cids.add(int(cid))
+
+      managers.clear()
+      managers.update(mgr_cids)
+
+      load_duty_rates_sync()
+    except Exception as e:
+      print(f"Sync error: {e}")
+
+
+def count_credited_shift_meals_sync(emp_name: str, uid: int | str, date_str: str, shift_id: str = "") -> int:
+  """Считает, сколько обеденных за конкретную смену уже начислено."""
   try:
-    ws_op = spreadsheet.worksheet("Операции")
-    op_headers = ws_op.row_values(1)
-    if len(op_headers) < 12 or not op_headers[11].strip():
-      ws_op.update_cell(1, 12, "Хэш чека")
-
-    ws_pay = spreadsheet.worksheet("Выплаты команде")
-    pay_rows = ws_pay.get_all_values()
-    ws_ref = spreadsheet.worksheet("Справочники")
-    ref_rows = ws_ref.get_all_records()
-
-    mgr_names = set()
-    cur_period = get_pay_period(now_astana())
-    batch_data = []
-    emp_cache.clear()
-
-    for idx, row in enumerate(pay_rows[1:], start=2):
-      if not row or not row[0].strip():
+    ws = spreadsheet.worksheet("Операции")
+    rows = ws.get_all_values()[1:]
+    cid_str = str(uid).strip()
+    emp_low = str(emp_name).strip().lower()
+    sid_low = str(shift_id).strip().lower()
+    count = 0
+    for r in rows:
+      if len(r) < 10:
         continue
-      name = row[0].strip()
-      role = row[1].strip().lower() if len(row) > 1 else ""
-      if any(w in role for w in ["управл", "менедж", "manager"]):
-        mgr_names.add(name.lower())
-
-      batch_data.append({
-          "range": f"D{idx}:L{idx}",
-          "values": [[
-              f'=IF(L{idx}<>""; SUMIFS(Операции!H:H; Операции!K:K; L{idx}; Операции!I:I; "К возмещению"); SUMIFS(Операции!H:H; Операции!D:D; A{idx}; Операции!I:I; "К возмещению"))',
-              f'=IF(L{idx}<>""; SUMIFS(Операции!E:E; Операции!K:K; L{idx}; Операции!C:C; J{idx}; Операции!I:I; "К возмещению"); SUMIFS(Операции!E:E; Операции!D:D; A{idx}; Операции!C:C; J{idx}; Операции!I:I; "К возмещению"))',
-              f'=IF(L{idx}<>""; SUMIFS(Операции!F:F; Операции!K:K; L{idx}; Операции!C:C; J{idx}; Операции!I:I; "К возмещению"); SUMIFS(Операции!F:F; Операции!D:D; A{idx}; Операции!C:C; J{idx}; Операции!I:I; "К возмещению"))',
-              f'=IF(L{idx}<>""; SUMIFS(Операции!G:G; Операции!K:K; L{idx}; Операции!C:C; J{idx}; Операции!I:I; "К возмещению"); SUMIFS(Операции!G:G; Операции!D:D; A{idx}; Операции!C:C; J{idx}; Операции!I:I; "К возмещению"))',
-              f"=E{idx}+F{idx}+G{idx}",
-              f'=IF(L{idx}<>""; SUMIFS(Операции!H:H; Операции!K:K; L{idx}; Операции!I:I; "Выплачено"); SUMIFS(Операции!H:H; Операции!D:D; A{idx}; Операции!I:I; "Выплачено"))',
-              cur_period,
-              f'=IF(L{idx}<>""; SUMIFS(\'Смены\'!G:G; \'Смены\'!J:J; L{idx}; \'Смены\'!C:C; J{idx}); SUMIFS(\'Смены\'!G:G; \'Смены\'!D:D; A{idx}; \'Смены\'!C:C; J{idx}))',
-              f'=IFERROR(VLOOKUP(A{idx}; \'Справочники\'!A:C; 3; FALSE); "")',
-          ]],
-      })
-
-    if batch_data:
-      ws_pay.batch_update(batch_data, value_input_option="USER_ENTERED")
-
-    for r in ref_rows:
-      r_name = str(r.get("Имя", "")).strip().lower()
-      cid = str(r.get("Chat ID", "")).strip()
-      if cid.isdigit() and r_name in mgr_names:
-        managers.add(int(cid))
-
-    load_duty_rates_sync()
+      if str(r[1]).strip() != date_str:
+        continue
+      if "отклон" in str(r[8]).strip().lower():
+        continue
+      if parse_kzt(r[5]) <= 0:
+        continue
+      comm = str(r[9]).strip().lower()
+      if "ч. смены" not in comm:
+        continue
+      if sid_low and "sh-" in comm and sid_low not in comm:
+        continue
+      row_emp = str(r[3]).strip().lower()
+      row_cid = str(r[10]).strip() if len(r) > 10 else ""
+      if (cid_str and row_cid == cid_str) or (emp_low and row_emp == emp_low):
+        count += 1
+    return count
   except Exception as e:
-    print(f"Sync error: {e}")
+    print(f"Count shift meals error: {e}")
+    return 0
+
+
+async def restore_active_shifts_async():
+  """Восстанавливает активные смены после рестарта и закрывает просроченные."""
+  try:
+    ws = await asyncio.to_thread(lambda: spreadsheet.worksheet("Смены"))
+    rows = await asyncio.to_thread(lambda: ws.get_all_values()[1:])
+    now = now_astana()
+    restored = 0
+
+    for r in rows:
+      if len(r) < 9 or str(r[8]).strip().lower() != "в работе":
+        continue
+      shift_id = str(r[0]).strip()
+      date_str = str(r[1]).strip()
+      emp = str(r[3]).strip()
+      start_str = str(r[4]).strip()
+      comment = str(r[7]).strip()
+      cid_str = str(r[9]).strip() if len(r) > 9 else ""
+      if not cid_str:
+        cid_str = await asyncio.to_thread(get_chat_id_by_emp_sync, emp)
+      if not cid_str.isdigit():
+        continue
+      uid = int(cid_str)
+
+      try:
+        d_part = datetime.strptime(date_str, "%d.%m.%Y").date()
+        t_part = datetime.strptime(start_str, "%H:%M").time()
+        start_dt = datetime(d_part.year, d_part.month, d_part.day, t_part.hour, t_part.minute, tzinfo=TZ_ASTANA)
+      except ValueError:
+        continue
+
+      credited = await asyncio.to_thread(count_credited_shift_meals_sync, emp, uid, date_str, shift_id)
+      next_milestone = start_dt + timedelta(hours=(credited + 1) * SHIFT_INTERVAL_H)
+      fed_on_site = "[накормлен]" in comment.lower()
+
+      shift_obj = {
+          "id": shift_id,
+          "date": date_str,
+          "start": start_dt,
+          "emp": emp,
+          "comment": comment,
+          "next_check": next_milestone,
+          "waiting": False,
+          "prompt_at": None,
+          "meals_credited": credited,
+          "fed_on_site": fed_on_site,
+          "pending_end": False,
+          "uid": uid,
+      }
+
+      if now >= next_milestone + timedelta(hours=SHIFT_TIMEOUT_H):
+        active_shifts[uid] = shift_obj
+        txt = await finish_shift(uid, end_dt=next_milestone, auto=True)
+        if txt:
+          try:
+            await bot.send_message(uid, txt, reply_markup=main_kb(uid), parse_mode="HTML")
+          except Exception:
+            pass
+        continue
+
+      if now >= next_milestone:
+        shift_obj["waiting"] = True
+        shift_obj["prompt_at"] = next_milestone
+        active_shifts[uid] = shift_obj
+        milestone_h = (credited + 1) * SHIFT_INTERVAL_H
+        deadline_str = (next_milestone + timedelta(hours=SHIFT_TIMEOUT_H)).strftime("%H:%M")
+        kb = IMarkup(inline_keyboard=[
+            [IBtn(text=f"🟢 Продолжаю работать (+{SHIFT_INTERVAL_H} ч)", callback_data="shift_extend")],
+            [IBtn(text="🔴 Завершить смену", callback_data="shift_end_inline")],
+        ])
+        meal_hint = (
+            "<i>Питание было на площадке — смена продлится без начисления обеденных.</i>"
+            if fed_on_site
+            else f"чтобы начислились обеденные ({fmt_kzt(MEAL_AMOUNT)})."
+        )
+        try:
+          await bot.send_message(
+              uid,
+              f"⏰ <b>Прошло {milestone_h} ч. смены!</b>\n━━━━━━━━━━━━━━\n"
+              f"📅 Дата: <b>{h(date_str)}</b>\n📝 Площадка: {h(comment)}\n\n"
+              f"Подтвердите продление смены в течение <b>{SHIFT_TIMEOUT_H} часов</b> (до <b>{deadline_str}</b>), "
+              f"{meal_hint}",
+              reply_markup=kb,
+              parse_mode="HTML",
+          )
+        except Exception:
+          pass
+      else:
+        active_shifts[uid] = shift_obj
+
+      restored += 1
+    if restored:
+      print(f"✅ Восстановлено активных смен: {restored}")
+  except Exception as e:
+    print(f"Restore active shifts error: {e}")
 
 
 def get_employee_sync(user: types.User) -> str:
@@ -678,65 +908,66 @@ def get_employee_sync(user: types.User) -> str:
   tg_display = (user.full_name or "Сотрудник").strip()
   matched_name = None
 
-  try:
-    ws_pay = spreadsheet.worksheet("Выплаты команде")
-    pay_rows = ws_pay.get_all_values()[1:]
-    for r in pay_rows:
-      if len(r) >= 12 and str(r[11]).strip() == uid:
-        raw_name = str(r[0]).strip()
-        if raw_name:
-          matched_name = raw_name
-          break
-
-    if not matched_name:
-      ws_ref = spreadsheet.worksheet("Справочники")
-      records = ws_ref.get_all_records()
-      for r in records:
-        if str(r.get("Chat ID", "")).strip() == uid:
-          matched_name = str(r.get("Имя", "")).strip()
-          break
-
-      if not matched_name and uname:
-        for r in records:
-          if str(r.get("Telegram никнейм", "")).strip().lower() == uname:
-            matched_name = str(r.get("Имя", "")).strip()
-            idx = records.index(r) + 2
-            ws_ref.update_cell(idx, 3, int(uid) if uid.isdigit() else uid)
+  with sheets_lock:
+    try:
+      ws_pay = spreadsheet.worksheet("Выплаты команде")
+      pay_rows = ws_pay.get_all_values()
+      for r in pay_rows[1:]:
+        if len(r) >= 12 and str(r[11]).strip() == uid:
+          raw_name = str(r[0]).strip()
+          if raw_name:
+            matched_name = raw_name
             break
 
-    if not matched_name:
-      matched_name = tg_display
-      ws_ref = spreadsheet.worksheet("Справочники")
-      next_ref = len(ws_ref.col_values(1)) + 1
-      ws_ref.update(
-          f"A{next_ref}:C{next_ref}",
-          [[matched_name, f"@{user.username}" if user.username else "-", int(uid) if uid.isdigit() else uid]],
-          value_input_option="USER_ENTERED",
-      )
+      if not matched_name:
+        ws_ref = spreadsheet.worksheet("Справочники")
+        records = ws_ref.get_all_records()
+        for r in records:
+          if str(r.get("Chat ID", "")).strip() == uid:
+            matched_name = str(r.get("Имя", "")).strip()
+            break
 
-    existing_names = [x.strip().lower() for x in ws_pay.col_values(1)]
-    if matched_name.lower() not in existing_names:
-      r_idx = len(existing_names) + 1
-      cur_period = get_pay_period(now_astana())
-      ws_pay.update(
-          f"A{r_idx}:L{r_idx}",
-          [[
-              matched_name, "Команда", "-",
-              f'=IF(L{r_idx}<>""; SUMIFS(Операции!H:H; Операции!K:K; L{r_idx}; Операции!I:I; "К возмещению"); SUMIFS(Операции!H:H; Операции!D:D; A{r_idx}; Операции!I:I; "К возмещению"))',
-              f'=IF(L{r_idx}<>""; SUMIFS(Операции!E:E; Операции!K:K; L{r_idx}; Операции!C:C; J{r_idx}; Операции!I:I; "К возмещению"); SUMIFS(Операции!E:E; Операции!D:D; A{r_idx}; Операции!C:C; J{r_idx}; Операции!I:I; "К возмещению"))',
-              f'=IF(L{r_idx}<>""; SUMIFS(Операции!F:F; Операции!K:K; L{r_idx}; Операции!C:C; J{r_idx}; Операции!I:I; "К возмещению"); SUMIFS(Операции!F:F; Операции!D:D; A{r_idx}; Операции!C:C; J{r_idx}; Операции!I:I; "К возмещению"))',
-              f'=IF(L{r_idx}<>""; SUMIFS(Операции!G:G; Операции!K:K; L{r_idx}; Операции!C:C; J{r_idx}; Операции!I:I; "К возмещению"); SUMIFS(Операции!G:G; Операции!D:D; A{r_idx}; Операции!C:C; J{r_idx}; Операции!I:I; "К возмещению"))',
-              f"=E{r_idx}+F{r_idx}+G{r_idx}",
-              f'=IF(L{r_idx}<>""; SUMIFS(Операции!H:H; Операции!K:K; L{r_idx}; Операции!I:I; "Выплачено"); SUMIFS(Операции!H:H; Операции!D:D; A{r_idx}; Операции!I:I; "Выплачено"))',
-              cur_period,
-              f'=IF(L{r_idx}<>""; SUMIFS(\'Смены\'!G:G; \'Смены\'!J:J; L{r_idx}; \'Смены\'!C:C; J{r_idx}); SUMIFS(\'Смены\'!G:G; \'Смены\'!D:D; A{r_idx}; \'Смены\'!C:C; J{r_idx}))',
-              int(uid) if uid.isdigit() else uid,
-          ]],
-          value_input_option="USER_ENTERED",
-      )
-  except Exception as e:
-    print(f"Emp sync error: {e}")
-    matched_name = tg_display
+        if not matched_name and uname:
+          for r in records:
+            if str(r.get("Telegram никнейм", "")).strip().lower() == uname:
+              matched_name = str(r.get("Имя", "")).strip()
+              idx = records.index(r) + 2
+              ws_ref.update_cell(idx, 3, int(uid) if uid.isdigit() else uid)
+              break
+
+      if not matched_name:
+        matched_name = tg_display
+        ws_ref = spreadsheet.worksheet("Справочники")
+        next_ref = next_free_row(ws_ref)
+        ws_ref.update(
+            f"A{next_ref}:C{next_ref}",
+            [[matched_name, f"@{user.username}" if user.username else "-", int(uid) if uid.isdigit() else uid]],
+            value_input_option="USER_ENTERED",
+        )
+
+      existing_names = [r[0].strip().lower() for r in pay_rows if r and r[0].strip()]
+      if matched_name.lower() not in existing_names:
+        r_idx = len(pay_rows) + 1
+        cur_period = get_pay_period(now_astana())
+        ws_pay.update(
+            f"A{r_idx}:L{r_idx}",
+            [[
+                matched_name, "Команда", "-",
+                f'=IF(L{r_idx}<>""; SUMIFS(Операции!H:H; Операции!K:K; L{r_idx}; Операции!I:I; "К возмещению"); SUMIFS(Операции!H:H; Операции!D:D; A{r_idx}; Операции!I:I; "К возмещению"))',
+                f'=IF(L{r_idx}<>""; SUMIFS(Операции!E:E; Операции!K:K; L{r_idx}; Операции!C:C; J{r_idx}; Операции!I:I; "К возмещению"); SUMIFS(Операции!E:E; Операции!D:D; A{r_idx}; Операции!C:C; J{r_idx}; Операции!I:I; "К возмещению"))',
+                f'=IF(L{r_idx}<>""; SUMIFS(Операции!F:F; Операции!K:K; L{r_idx}; Операции!C:C; J{r_idx}; Операции!I:I; "К возмещению"); SUMIFS(Операции!F:F; Операции!D:D; A{r_idx}; Операции!C:C; J{r_idx}; Операции!I:I; "К возмещению"))',
+                f'=IF(L{r_idx}<>""; SUMIFS(Операции!G:G; Операции!K:K; L{r_idx}; Операции!C:C; J{r_idx}; Операции!I:I; "К возмещению"); SUMIFS(Операции!G:G; Операции!D:D; A{r_idx}; Операции!C:C; J{r_idx}; Операции!I:I; "К возмещению"))',
+                f"=E{r_idx}+F{r_idx}+G{r_idx}",
+                f'=IF(L{r_idx}<>""; SUMIFS(Операции!H:H; Операции!K:K; L{r_idx}; Операции!I:I; "Выплачено"); SUMIFS(Операции!H:H; Операции!D:D; A{r_idx}; Операции!I:I; "Выплачено"))',
+                cur_period,
+                f'=IF(L{r_idx}<>""; SUMIFS(\'Смены\'!G:G; \'Смены\'!J:J; L{r_idx}; \'Смены\'!C:C; J{r_idx}); SUMIFS(\'Смены\'!G:G; \'Смены\'!D:D; A{r_idx}; \'Смены\'!C:C; J{r_idx}))',
+                int(uid) if uid.isdigit() else uid,
+            ]],
+            value_input_option="USER_ENTERED",
+        )
+    except Exception as e:
+      print(f"Emp sync error: {e}")
+      matched_name = tg_display
 
   emp_cache[uid] = matched_name
   return matched_name
@@ -748,23 +979,37 @@ async def get_emp(user: types.User) -> str:
 
 # --- ПОСЛЕДОВАТЕЛЬНАЯ ЗАПИСЬ СМЕН В ЛИСТ «СМЕНЫ» ---
 def log_shift_start_sync(shift_id: str, date_str: str, emp: str, start_dt: datetime, comment: str, chat_id: int | str = ""):
-  try:
-    ws = spreadsheet.worksheet("Смены")
-    period = get_pay_period_from_str(date_str)
-    cid_str = str(chat_id).strip() if chat_id else get_chat_id_by_emp_sync(emp)
-    cid_val = int(cid_str) if cid_str.isdigit() else cid_str
+  with sheets_lock:
+    try:
+      ws = spreadsheet.worksheet("Смены")
+      period = get_pay_period_from_str(date_str)
+      cid_str = str(chat_id).strip() if chat_id else get_chat_id_by_emp_sync(emp)
+      cid_val = int(cid_str) if cid_str.isdigit() else cid_str
 
-    next_row = len(ws.col_values(1)) + 1
-    ws.update(
-        f"A{next_row}:J{next_row}",
-        [[
-            shift_id, date_str, period, emp,
-            start_dt.strftime("%H:%M"), "—", 0, comment, "В работе", cid_val,
-        ]],
-        value_input_option="USER_ENTERED",
-    )
-  except Exception as e:
-    print(f"Shift start log error: {e}")
+      next_row = next_free_row(ws)
+      ws.update(
+          f"A{next_row}:J{next_row}",
+          [[
+              shift_id, date_str, period, emp,
+              start_dt.strftime("%H:%M"), "—", 0, escape_formula_prefix(comment), "В работе", cid_val,
+          ]],
+          value_input_option="USER_ENTERED",
+      )
+    except Exception as e:
+      print(f"Shift start log error: {e}")
+
+
+def mark_shift_fed_in_sheet_sync(shift_id: str, new_comment: str):
+  with sheets_lock:
+    try:
+      ws = spreadsheet.worksheet("Смены")
+      rows = ws.get_all_values()
+      for idx, r in enumerate(rows[1:], start=2):
+        if r and r[0].strip() == shift_id:
+          ws.update_cell(idx, 8, escape_formula_prefix(new_comment))
+          return
+    except Exception as e:
+      print(f"Mark shift fed error: {e}")
 
 
 def log_shift_end_sync(
@@ -775,82 +1020,87 @@ def log_shift_end_sync(
     custom_status: str = None,
     shift_data: dict = None,
 ):
-  try:
-    ws = spreadsheet.worksheet("Смены")
-    rows = ws.get_all_values()
-    status = custom_status or ("Автозакрытие" if auto else "Завершена")
-    h_val = round(hours_worked, 2)
-    for idx, r in enumerate(rows[1:], start=2):
-      if r and r[0].strip() == shift_id:
-        ws.update(
-            f"F{idx}:I{idx}",
-            [[end_dt.strftime("%H:%M"), h_val, r[7] if len(r) > 7 else "", status]],
-            value_input_option="USER_ENTERED",
-        )
-        return
+  with sheets_lock:
+    try:
+      ws = spreadsheet.worksheet("Смены")
+      rows = ws.get_all_values()
+      status = custom_status or ("Автозакрытие" if auto else "Завершена")
+      h_val = round(hours_worked, 2)
+      for idx, r in enumerate(rows[1:], start=2):
+        if r and r[0].strip() == shift_id:
+          cur_comm = r[7] if len(r) > 7 else ""
+          ws.update(
+              f"F{idx}:I{idx}",
+              [[end_dt.strftime("%H:%M"), h_val, cur_comm, status]],
+              value_input_option="USER_ENTERED",
+          )
+          return
 
-    date_str = (shift_data or {}).get("date", end_dt.strftime("%d.%m.%Y"))
-    period = get_pay_period_from_str(date_str)
-    emp = (shift_data or {}).get("emp", "Сотрудник")
-    start_str = shift_data["start"].strftime("%H:%M") if (shift_data and shift_data.get("start")) else "—"
-    comment = (shift_data or {}).get("comment", "")
-    raw_cid = str((shift_data or {}).get("uid") or get_chat_id_by_emp_sync(emp)).strip()
-    cid_val = int(raw_cid) if raw_cid.isdigit() else raw_cid
+      date_str = (shift_data or {}).get("date", end_dt.strftime("%d.%m.%Y"))
+      period = get_pay_period_from_str(date_str)
+      emp = (shift_data or {}).get("emp", "Сотрудник")
+      start_str = shift_data["start"].strftime("%H:%M") if (shift_data and shift_data.get("start")) else "—"
+      comment = escape_formula_prefix((shift_data or {}).get("comment", ""))
+      raw_cid = str((shift_data or {}).get("uid") or get_chat_id_by_emp_sync(emp)).strip()
+      cid_val = int(raw_cid) if raw_cid.isdigit() else raw_cid
 
-    next_row = len(ws.col_values(1)) + 1
-    ws.update(
-        f"A{next_row}:J{next_row}",
-        [[
-            shift_id, date_str, period, emp,
-            start_str, end_dt.strftime("%H:%M"),
-            h_val, comment, status, cid_val,
-        ]],
-        value_input_option="USER_ENTERED",
-    )
-  except Exception as e:
-    print(f"Shift end log error: {e}")
+      next_row = len(rows) + 1
+      ws.update(
+          f"A{next_row}:J{next_row}",
+          [[
+              shift_id, date_str, period, emp,
+              start_str, end_dt.strftime("%H:%M"),
+              h_val, comment, status, cid_val,
+          ]],
+          value_input_option="USER_ENTERED",
+      )
+    except Exception as e:
+      print(f"Shift end log error: {e}")
 
 
 def log_full_completed_shift_sync(shift_id: str, date_str: str, emp: str, start_dt: datetime, end_dt: datetime, comment: str, chat_id: int | str = ""):
-  try:
-    ws = spreadsheet.worksheet("Смены")
-    period = get_pay_period_from_str(date_str)
-    if end_dt <= start_dt:
-      end_dt += timedelta(days=1)
-    dur = max(timedelta(0), end_dt - start_dt)
-    hours_worked = round(dur.total_seconds() / 3600.0, 2)
-    cid_str = str(chat_id).strip() if chat_id else get_chat_id_by_emp_sync(emp)
-    cid_val = int(cid_str) if cid_str.isdigit() else cid_str
+  with sheets_lock:
+    try:
+      ws = spreadsheet.worksheet("Смены")
+      period = get_pay_period_from_str(date_str)
+      if end_dt < start_dt:
+        end_dt += timedelta(days=1)
+      dur = max(timedelta(0), end_dt - start_dt)
+      hours_worked = round(dur.total_seconds() / 3600.0, 2)
+      cid_str = str(chat_id).strip() if chat_id else get_chat_id_by_emp_sync(emp)
+      cid_val = int(cid_str) if cid_str.isdigit() else cid_str
 
-    next_row = len(ws.col_values(1)) + 1
-    ws.update(
-        f"A{next_row}:J{next_row}",
-        [[
-            shift_id, date_str, period, emp,
-            start_dt.strftime("%H:%M"), end_dt.strftime("%H:%M"),
-            hours_worked, comment, "Завершена", cid_val,
-        ]],
-        value_input_option="USER_ENTERED",
-    )
-  except Exception as e:
-    print(f"Full retro shift log error: {e}")
+      next_row = next_free_row(ws)
+      ws.update(
+          f"A{next_row}:J{next_row}",
+          [[
+              shift_id, date_str, period, emp,
+              start_dt.strftime("%H:%M"), end_dt.strftime("%H:%M"),
+              hours_worked, escape_formula_prefix(comment), "Завершена", cid_val,
+          ]],
+          value_input_option="USER_ENTERED",
+      )
+    except Exception as e:
+      print(f"Full retro shift log error: {e}")
 
 
 # --- КАССА ГЛАВНОГО УПРАВЛЯЮЩЕГО ---
 def get_admin_cash_summary_sync() -> dict:
   try:
     ws = spreadsheet.worksheet("Касса управляющего")
-    vals = ws.get("K2:K4")
-    if len(vals) >= 3:
-      inc = parse_kzt(vals[0][0]) if vals[0] else 0.0
-      exp = parse_kzt(vals[1][0]) if vals[1] else 0.0
-      bal = parse_kzt(vals[2][0]) if vals[2] else (inc - exp)
-      return {"income": inc, "expense": exp, "balance": bal}
     rows = ws.get_all_values()[1:]
-    inc = sum(parse_kzt(r[5]) for r in rows if len(r) > 5)
-    exp = sum(parse_kzt(r[6]) for r in rows if len(r) > 6)
+    inc = 0.0
+    exp = 0.0
+    for r in rows:
+      if not r or not any(cell.strip() for cell in r[:7]):
+        continue
+      if len(r) > 5:
+        inc += parse_kzt(r[5])
+      if len(r) > 6:
+        exp += parse_kzt(r[6])
     return {"income": inc, "expense": exp, "balance": inc - exp}
-  except Exception:
+  except Exception as e:
+    print(f"Admin cash read error: {e}")
     return {"income": 0.0, "expense": 0.0, "balance": 0.0}
 
 
@@ -858,26 +1108,27 @@ def add_admin_cash_entry_sync(
     calc_date: str, op_type: str, category: str, income: float,
     expense: float, comment: str, drive_link: str = None,
 ):
-  try:
-    ws = spreadsheet.worksheet("Касса управляющего")
-    tx = f"ADM-{random.randint(10000, 99999)}"
-    period = get_pay_period_from_str(calc_date)
-    safe_comment = (comment or "").replace('"', "«").strip()
-    if drive_link and safe_comment:
-      cell_h = f'=HYPERLINK("{drive_link}"; "📎 Чек | {safe_comment}")'
-    elif drive_link:
-      cell_h = f'=HYPERLINK("{drive_link}"; "📎 Открыть чек")'
-    else:
-      cell_h = safe_comment if safe_comment else "—"
+  with sheets_lock:
+    try:
+      ws = spreadsheet.worksheet("Касса управляющего")
+      tx = f"ADM-{random.randint(10000, 99999)}"
+      period = get_pay_period_from_str(calc_date)
+      safe_comment = sanitize_sheet_text(comment)
+      if drive_link and safe_comment:
+        cell_h = f'=HYPERLINK("{drive_link}"; "📎 Чек | {safe_comment}")'
+      elif drive_link:
+        cell_h = f'=HYPERLINK("{drive_link}"; "📎 Открыть чек")'
+      else:
+        cell_h = escape_formula_prefix(safe_comment) if safe_comment else "—"
 
-    next_row = len(ws.col_values(1)) + 1
-    ws.update(
-        f"A{next_row}:H{next_row}",
-        [[tx, calc_date, period, op_type, category, income, expense, cell_h]],
-        value_input_option="USER_ENTERED",
-    )
-  except Exception as e:
-    print(f"Admin cash write error: {e}")
+      next_row = next_free_row(ws)
+      ws.update(
+          f"A{next_row}:H{next_row}",
+          [[tx, calc_date, period, op_type, category, income, expense, cell_h]],
+          value_input_option="USER_ENTERED",
+      )
+    except Exception as e:
+      print(f"Admin cash write error: {e}")
 
 
 def get_all_team_members_sync():
@@ -885,13 +1136,14 @@ def get_all_team_members_sync():
     ws_pay = spreadsheet.worksheet("Выплаты команде")
     rows = ws_pay.get_all_values()[1:]
     cur_period = get_pay_period(now_astana())
+    by_cid, by_name = build_hours_map_sync(cur_period)
     team = []
     for r in rows:
       if r and r[0].strip():
         name = r[0].strip()
         bal = parse_kzt(r[3]) if len(r) > 3 else 0.0
         cid = str(r[11]).strip() if len(r) > 11 else ""
-        hrs, _ = get_worked_hours_sync(name, cid, cur_period)
+        hrs, _ = by_cid.get(cid) or by_name.get(name.lower()) or (0.0, 0)
         team.append((name, bal, hrs))
     return team
   except Exception:
@@ -904,33 +1156,34 @@ def add_operation_sync(
     comment: str, status: str = "К возмещению", drive_link: str = None,
     tx_id: str = None, chat_id: int | str = "", file_hash: str = "",
 ):
-  ws = spreadsheet.worksheet("Операции")
-  tx = tx_id or f"TX-{random.randint(10000, 99999)}"
-  period = get_pay_period_from_str(calc_date)
-  cid_str = str(chat_id).strip() if chat_id else get_chat_id_by_emp_sync(employee)
-  cid_val = int(cid_str) if cid_str.isdigit() else cid_str
+  with sheets_lock:
+    ws = spreadsheet.worksheet("Операции")
+    tx = tx_id or f"TX-{random.randint(10000, 99999)}"
+    period = get_pay_period_from_str(calc_date)
+    cid_str = str(chat_id).strip() if chat_id else get_chat_id_by_emp_sync(employee)
+    cid_val = int(cid_str) if cid_str.isdigit() else cid_str
 
-  next_row = len(ws.col_values(1)) + 1
-  taxi_val = amount if category == "Такси" else 0
-  meals_val = amount if category == "Обеденные" else 0
-  other_val = amount if category == "Прочие расходы" else 0
-  safe_comment = (comment or "").replace('"', "«").strip()
-  if drive_link and safe_comment:
-    check_cell = f'=HYPERLINK("{drive_link}"; "📎 Чек | {safe_comment}")'
-  elif drive_link:
-    check_cell = f'=HYPERLINK("{drive_link}"; "📎 Открыть чек")'
-  else:
-    check_cell = safe_comment if safe_comment else "Без чека"
+    next_row = next_free_row(ws)
+    taxi_val = amount if category == "Такси" else 0
+    meals_val = amount if category == "Обеденные" else 0
+    other_val = amount if category == "Прочие расходы" else 0
+    safe_comment = sanitize_sheet_text(comment)
+    if drive_link and safe_comment:
+      check_cell = f'=HYPERLINK("{drive_link}"; "📎 Чек | {safe_comment}")'
+    elif drive_link:
+      check_cell = f'=HYPERLINK("{drive_link}"; "📎 Открыть чек")'
+    else:
+      check_cell = escape_formula_prefix(safe_comment) if safe_comment else "Без чека"
 
-  ws.update(
-      f"A{next_row}:L{next_row}",
-      [[
-          tx, calc_date, period, employee, taxi_val, meals_val, other_val,
-          f"=E{next_row}+F{next_row}+G{next_row}", status, check_cell,
-          cid_val, file_hash,
-      ]],
-      value_input_option="USER_ENTERED",
-  )
+    ws.update(
+        f"A{next_row}:L{next_row}",
+        [[
+            tx, calc_date, period, employee, taxi_val, meals_val, other_val,
+            f"=E{next_row}+F{next_row}+G{next_row}", status, check_cell,
+            cid_val, file_hash,
+        ]],
+        value_input_option="USER_ENTERED",
+    )
 
 
 def get_debts_sync(filter_emp: str = None, filter_uid: int | str = None):
@@ -981,7 +1234,7 @@ def is_duty_operation(comment: str) -> bool:
   return any(role.lower() in low for _, role in DUTY_ROLES)
 
 
-def build_employee_period_summary_sync(emp_name: str, uid: int | str, target_period: str, is_final: bool = True) -> str:
+def get_employee_period_metrics_sync(emp_name: str, uid: int | str, target_period: str) -> dict:
   hrs, shifts_cnt = get_worked_hours_sync(emp_name, uid, target_period)
   ws_op = spreadsheet.worksheet("Операции")
   op_rows = ws_op.get_all_values()[1:]
@@ -1046,38 +1299,55 @@ def build_employee_period_summary_sync(emp_name: str, uid: int | str, target_per
         else:
           other_period += other_v
 
-  period_total = taxi_period + meals_period + duties_period + other_period
+  return {
+      "hrs": hrs,
+      "shifts_cnt": shifts_cnt,
+      "reqs": reqs,
+      "taxi_period": taxi_period,
+      "meals_period": meals_period,
+      "duties_period": duties_period,
+      "duties_count": duties_count,
+      "other_period": other_period,
+      "period_total": taxi_period + meals_period + duties_period + other_period,
+      "paid_period": paid_period,
+      "total_unpaid_balance": total_unpaid_balance,
+      "advance_issued": advance_issued,
+  }
 
-  if total_unpaid_balance > 0.01:
-    bal_line = f"💵 <b>Итоговый баланс к выплате: {fmt_kzt(total_unpaid_balance)}</b>"
-  elif total_unpaid_balance < -0.01:
-    bal_line = f"🟢 <b>Аванс / подотчётный остаток: +{fmt_kzt(abs(total_unpaid_balance))}</b>"
+
+def build_employee_period_summary_sync(emp_name: str, uid: int | str, target_period: str, is_final: bool = True) -> str:
+  m = get_employee_period_metrics_sync(emp_name, uid, target_period)
+
+  if m["total_unpaid_balance"] > 0.01:
+    bal_line = f"💵 <b>Итоговый баланс к выплате: {fmt_kzt(m['total_unpaid_balance'])}</b>"
+  elif m["total_unpaid_balance"] < -0.01:
+    bal_line = f"🟢 <b>Аванс / подотчётный остаток: +{fmt_kzt(abs(m['total_unpaid_balance']))}</b>"
   else:
     bal_line = "✨ <b>Все расчёты закрыты (0 ₸)</b>"
 
-  adv_line = f"\n• Выдано авансом / подотчёт: <b>{fmt_kzt(advance_issued)}</b>" if advance_issued > 0 else ""
-  paid_line = f"\n• Уже выплачено за период: <b>{fmt_kzt(paid_period)}</b>" if paid_period > 0 else ""
+  adv_line = f"\n• Выдано авансом / подотчёт: <b>{fmt_kzt(m['advance_issued'])}</b>" if m["advance_issued"] > 0 else ""
+  paid_line = f"\n• Уже выплачено за период: <b>{fmt_kzt(m['paid_period'])}</b>" if m["paid_period"] > 0 else ""
 
   if is_final:
-    title = f"📊 <b>Итоговый отчёт за расчётный период</b>\n📅 Период: <b>{target_period}</b>"
-    footer = f"💳 Реквизиты для выплаты: <code>{reqs}</code>\n\n{PAYMENT_NOTICE_HTML}"
+    title = f"📊 <b>Итоговый отчёт за расчётный период</b>\n📅 Период: <b>{h(target_period)}</b>"
+    footer = f"💳 Реквизиты для выплаты: <code>{h(m['reqs'])}</code>\n\n{PAYMENT_NOTICE_HTML}"
   else:
     title = (
         f"⏰ <b>Напоминание: завтра закрытие расчётного периода!</b>\n"
-        f"📅 Период: <b>{target_period}</b>\n"
+        f"📅 Период: <b>{h(target_period)}</b>\n"
         f"<i>Пожалуйста, догрузите все оставшиеся чеки и закройте смены до конца периода.</i>"
     )
     footer = f"\n{PAYMENT_NOTICE_HTML}"
 
   return (
       f"{title}\n━━━━━━━━━━━━━━\n"
-      f"👤 Сотрудник: <b>{emp_name}</b>\n"
-      f"⏱ Смен: <b>{shifts_cnt}</b> | Отработано: <b>{hrs:.2f} ч.</b>\n\n"
-      f"📋 <b>Накоплено за период ({fmt_kzt(period_total)}):</b>\n"
-      f"• 🎛 Дежурства и пультовые ({duties_count} вых.): <b>{fmt_kzt(duties_period)}</b>\n"
-      f"• 🚕 Такси: <b>{fmt_kzt(taxi_period)}</b>\n"
-      f"• 🍔 Обеденные: <b>{fmt_kzt(meals_period)}</b>\n"
-      f"• 🧾 Прочие расходы: <b>{fmt_kzt(other_period)}</b>"
+      f"👤 Сотрудник: <b>{h(emp_name)}</b>\n"
+      f"⏱ Смен: <b>{m['shifts_cnt']}</b> | Отработано: <b>{m['hrs']:.2f} ч.</b>\n\n"
+      f"📋 <b>Накоплено за период ({fmt_kzt(m['period_total'])}):</b>\n"
+      f"• 🎛 Дежурства и пультовые ({m['duties_count']} вых.): <b>{fmt_kzt(m['duties_period'])}</b>\n"
+      f"• 🚕 Такси: <b>{fmt_kzt(m['taxi_period'])}</b>\n"
+      f"• 🍔 Обеденные: <b>{fmt_kzt(m['meals_period'])}</b>\n"
+      f"• 🧾 Прочие расходы: <b>{fmt_kzt(m['other_period'])}</b>"
       f"{paid_line}{adv_line}\n━━━━━━━━━━━━━━\n"
       f"{bal_line}\n\n"
       f"{footer}"
@@ -1102,7 +1372,7 @@ def build_admin_period_report_sync(target_period: str) -> tuple[str, list[tuple[
       period_out_by_cat[cat_name] = period_out_by_cat.get(cat_name, 0.0) + exp_v
 
   total_period_out = sum(period_out_by_cat.values())
-  cat_lines = [f"  — {c}: <b>{fmt_kzt(v)}</b>" for c, v in period_out_by_cat.items()]
+  cat_lines = [f"  — {h(c)}: <b>{fmt_kzt(v)}</b>" for c, v in period_out_by_cat.items()]
   cat_block = "\n".join(cat_lines) if cat_lines else "  — Расходов из кассы за период не было"
 
   ws_pay = spreadsheet.worksheet("Выплаты команде")
@@ -1111,6 +1381,8 @@ def build_admin_period_report_sync(target_period: str) -> tuple[str, list[tuple[
   op_rows = ws_op.get_all_values()[1:]
   ws_sh = spreadsheet.worksheet("Смены")
   sh_rows = ws_sh.get_all_values()[1:]
+
+  by_cid, by_name = build_hours_map_sync(target_period)
 
   pending_ops = [r for r in op_rows if len(r) >= 9 and str(r[2]).strip() == target_period and "на согласовании" in str(r[8]).strip().lower()]
   open_shifts = [r for r in sh_rows if len(r) >= 9 and str(r[2]).strip() == target_period and "в работе" in str(r[8]).strip().lower()]
@@ -1125,7 +1397,7 @@ def build_admin_period_report_sync(target_period: str) -> tuple[str, list[tuple[
     emp = pr[0].strip()
     reqs = pr[2].strip().lstrip("'") if (len(pr) > 2 and pr[2].strip() not in ("", "-")) else "—"
     cid = str(pr[11]).strip() if len(pr) > 11 else ""
-    hrs, sh_cnt = get_worked_hours_sync(emp, cid, target_period)
+    hrs, sh_cnt = by_cid.get(cid) or by_name.get(emp.lower()) or (0.0, 0)
 
     emp_low = emp.lower()
     period_accrued = 0.0
@@ -1158,8 +1430,8 @@ def build_admin_period_report_sync(target_period: str) -> tuple[str, list[tuple[
       st_str = "⚪️ 0 ₸"
 
     team_lines.append(
-        f"• <b>{emp}</b>: {hrs:.2f} ч. ({sh_cnt} см.) | За период: {fmt_kzt(period_accrued)} | {st_str}\n"
-        f"  💳 <code>{reqs}</code>"
+        f"• <b>{h(emp)}</b>: {hrs:.2f} ч. ({sh_cnt} см.) | За период: {fmt_kzt(period_accrued)} | {st_str}\n"
+        f"  💳 <code>{h(reqs)}</code>"
     )
 
   team_block = "\n".join(team_lines) if team_lines else "• Активности по команде за этот период нет."
@@ -1173,7 +1445,7 @@ def build_admin_period_report_sync(target_period: str) -> tuple[str, list[tuple[
 
   report_text = (
       f"📑 <b>РАСШИРЕННЫЙ ОТЧЁТ АДМИНИСТРАТОРА</b>\n"
-      f"📅 Период: <b>{target_period}</b>\n━━━━━━━━━━━━━━\n"
+      f"📅 Период: <b>{h(target_period)}</b>\n━━━━━━━━━━━━━━\n"
       f"💼 <b>Касса управляющего за период:</b>\n"
       f"• Пополнено за период: <b>+{fmt_kzt(period_in)}</b>\n"
       f"• Расходы из кассы за период: <b>-{fmt_kzt(total_period_out)}</b>\n"
@@ -1189,18 +1461,23 @@ def build_admin_period_report_sync(target_period: str) -> tuple[str, list[tuple[
 
 
 def check_and_mark_scheduler_flag_sync(flag_key: str) -> bool:
-  try:
-    ws_ref = spreadsheet.worksheet("Справочники")
-    raw = str(ws_ref.acell("H1").value or "").strip()
-    sent_keys = [x.strip() for x in raw.split("|") if x.strip()]
-    if flag_key in sent_keys:
-      return False
-    sent_keys.append(flag_key)
-    ws_ref.update_acell("H1", "|".join(sent_keys[-30:]))
-    return True
-  except Exception as e:
-    print(f"Scheduler flag check error: {e}")
+  if flag_key in scheduler_sent_cache:
     return False
+  with sheets_lock:
+    try:
+      ws_ref = spreadsheet.worksheet("Справочники")
+      raw = str(ws_ref.acell("H1").value or "").strip()
+      sent_keys = [x.strip() for x in raw.split("|") if x.strip()]
+      if flag_key in sent_keys:
+        scheduler_sent_cache.add(flag_key)
+        return False
+      sent_keys.append(flag_key)
+      ws_ref.update_acell("H1", "|".join(sent_keys[-30:]))
+      scheduler_sent_cache.add(flag_key)
+      return True
+    except Exception as e:
+      print(f"Scheduler flag check error: {e}")
+      return False
 
 
 async def send_period_reports_to_all(target_period: str, is_final: bool = True):
@@ -1229,7 +1506,7 @@ async def send_period_reports_to_all(target_period: str, is_final: bool = True):
       admin_txt, payable_list = await asyncio.to_thread(build_admin_period_report_sync, target_period)
       kb = []
       for emp, bal in payable_list[:15]:
-        kb.append([IBtn(text=f"💸 Оплатить: {emp} ({fmt_kzt(bal)})", callback_data=f"pay|{emp[:20]}")])
+        kb.append([IBtn(text=f"💸 Оплатить: {emp} ({fmt_kzt(bal)})", callback_data=f"pay|{emp_hash(emp)}")])
       markup = IMarkup(inline_keyboard=kb) if kb else None
       for aid in ENV_ADMIN_IDS:
         try:
@@ -1299,6 +1576,8 @@ async def broadcast_decision_to_admins(
     summary_title: str,
 ):
   for chat_id, msg_id in (msg_refs or []):
+    if chat_id == actor_id:
+      continue
     try:
       await bot.edit_message_reply_markup(chat_id=chat_id, message_id=msg_id, reply_markup=None)
     except Exception:
@@ -1312,7 +1591,7 @@ async def broadcast_decision_to_admins(
           aid,
           f"📢 <b>Решение по запросу:</b> {summary_title}\n"
           f"• Статус: <b>{decision_line}</b>\n"
-          f"• Принял решение: <b>{actor_name}</b>",
+          f"• Принял решение: <b>{h(actor_name)}</b>",
           parse_mode="HTML",
       )
     except Exception:
@@ -1365,14 +1644,14 @@ async def cb_noop(c: types.CallbackQuery):
 async def cb_cal_nav(c: types.CallbackQuery):
   await c.answer()
   _, act, y, m = c.data.split("|")
-  await c.message.edit_reply_markup(reply_markup=month_grid_kb(act, int(y), int(m)))
+  await safe_edit_reply_markup(c.message, reply_markup=month_grid_kb(act, int(y), int(m)))
 
 
 @dp.callback_query(F.data.startswith("qdate|"))
 async def cb_qdate_nav(c: types.CallbackQuery):
   await c.answer()
   _, act = c.data.split("|")
-  await c.message.edit_reply_markup(reply_markup=date_picker_kb(act))
+  await safe_edit_reply_markup(c.message, reply_markup=date_picker_kb(act))
 
 
 # =====================================================================
@@ -1427,7 +1706,7 @@ async def cb_cancel_fsm_action(c: types.CallbackQuery, state: FSMContext):
   await c.answer("Отменено")
   await state.clear()
   waiting_reqs.discard(c.from_user.id)
-  await c.message.edit_text("❌ <b>Действие отменено.</b>", parse_mode="HTML")
+  await safe_edit_text(c.message, "❌ <b>Действие отменено.</b>", parse_mode="HTML")
 
 
 @dp.message(CommandStart())
@@ -1444,9 +1723,9 @@ async def cmd_start(m: types.Message, state: FSMContext):
     return
 
   await m.answer(
-      f"👋 <b>Привет, {name}!</b>\n━━━━━━━━━━━━━━\n"
+      f"👋 <b>Привет, {h(name)}!</b>\n━━━━━━━━━━━━━━\n"
       f"🕒 Время Астаны: <b>{now_astana().strftime('%H:%M')}</b>\n"
-      f"📅 Расчетный период: <b>{cur_period}</b>\n\n"
+      f"📅 Расчетный период: <b>{h(cur_period)}</b>\n\n"
       f"<blockquote>Отправляйте фото чеков (можно сразу несколько), скриншоты доставки и такси, PDF-чеки или отмечайте смены и дежурства.</blockquote>\n"
       f"{PAYMENT_NOTICE_HTML}",
       reply_markup=main_kb(uid), parse_mode="HTML",
@@ -1462,7 +1741,7 @@ async def msg_expand_personal(m: types.Message):
   name = await get_emp(m.from_user)
   kb = IMarkup(inline_keyboard=[[IBtn(text="🔽 Свернуть личное", callback_data="personal_collapse")]])
   await m.answer(
-      f"👤 <b>Личный режим — {name}</b>\n"
+      f"👤 <b>Личный режим — {h(name)}</b>\n"
       f"<i>Сейчас все добавленные вами чеки, дежурства (пультовые), обеды и смены записываются в ваш личный баланс.</i>\n"
       f"<i>Чтобы вернуться в Кассу управления, нажмите «🔽 Свернуть личное».</i>",
       reply_markup=main_kb(uid),
@@ -1500,7 +1779,7 @@ async def grant_management_by_password(m: types.Message):
   if is_admin(uid):
     await render_control_panel(m, uid, send_reply_kb=True)
     return
-  managers.add(uid)
+  manual_managers.add(uid)
   await m.answer(
       "🔓 <b>Доступ к управлению (контроль смен команды) активирован!</b>\n"
       "<i>Доступ к финансам и кассе открыт только для ID, прописанных в .env.</i>",
@@ -1509,18 +1788,13 @@ async def grant_management_by_password(m: types.Message):
   await render_control_panel(m, uid, send_reply_kb=True)
 
 
-@dp.message(Command("disa2026"))
-async def cmd_disa2026_shortcut(m: types.Message):
-  await grant_management_by_password(m)
-
-
 @dp.message(Command("login"))
 async def cmd_login(m: types.Message):
   parts = m.text.split(maxsplit=1)
   if len(parts) > 1 and parts[1].strip() == ADMIN_PASSWORD:
     await grant_management_by_password(m)
   else:
-    await m.answer("⚠️ Неверный пароль доступа к управлению.")
+    await m.answer("⚠️ Неверный пароль доступа к управлению. Формат: <code>/login пароль</code>", parse_mode="HTML")
 
 
 @dp.message(Command("manager"))
@@ -1528,6 +1802,8 @@ async def cmd_manager(m: types.Message):
   parts = m.text.split(maxsplit=1)
   if len(parts) > 1 and parts[1].strip() in (MANAGER_PASSWORD, ADMIN_PASSWORD):
     await grant_management_by_password(m)
+  else:
+    await m.answer("⚠️ Неверный пароль управляющего. Формат: <code>/manager пароль</code>", parse_mode="HTML")
 
 
 @dp.message(F.text == "💰 Мой баланс")
@@ -1537,18 +1813,8 @@ async def msg_balance(m: types.Message):
   name = await get_emp(m.from_user)
   cur_period = get_pay_period(now_astana())
 
-  (_, items), (hrs, shifts_cnt) = await asyncio.gather(
-      asyncio.to_thread(get_debts_sync, name, uid),
-      asyncio.to_thread(get_worked_hours_sync, name, uid, cur_period),
-  )
-
-  total = sum(x["amount"] for x in items)
-  taxi_sum = sum(x["amount"] for x in items if x["cat"] == "Такси" and x["amount"] > 0 and x["period"] == cur_period)
-  meals_sum = sum(x["amount"] for x in items if x["cat"] == "Обеденные" and x["amount"] > 0 and x["period"] == cur_period)
-  duty_items = [x for x in items if x["cat"] == "Прочие расходы" and x["amount"] > 0 and x["period"] == cur_period and is_duty_operation(x["comment"])]
-  duty_sum = sum(x["amount"] for x in duty_items)
-  other_sum = sum(x["amount"] for x in items if x["cat"] == "Прочие расходы" and x["amount"] > 0 and x["period"] == cur_period and not is_duty_operation(x["comment"]))
-  advance_sum = sum(abs(x["amount"]) for x in items if x["amount"] < 0)
+  metrics = await asyncio.to_thread(get_employee_period_metrics_sync, name, uid, cur_period)
+  total = metrics["total_unpaid_balance"]
 
   if total > 0.01:
     status = f"💵 <b>Личный баланс к выплате: {fmt_kzt(total)}</b>"
@@ -1557,18 +1823,21 @@ async def msg_balance(m: types.Message):
   else:
     status = "✨ <b>Все расчёты закрыты (0 ₸)</b>"
 
-  adv_line = f"\n💳 <i>Выдано авансом / подотчёт: {fmt_kzt(advance_sum)}</i>" if advance_sum > 0 else ""
+  adv_line = f"\n💳 <i>Выдано авансом / подотчёт: {fmt_kzt(metrics['advance_issued'])}</i>" if metrics["advance_issued"] > 0 else ""
+  paid_line = f"\n• Уже выплачено за период: <b>{fmt_kzt(metrics['paid_period'])}</b>" if metrics["paid_period"] > 0 else ""
 
-  await wait.edit_text(
-      f"👤 <b>Личный баланс: {name}</b>\n"
-      f"📅 Период: <b>{cur_period}</b>\n"
-      f"⏱ Смен: <b>{shifts_cnt}</b> | Отработано за период: <b>{hrs:.2f} ч.</b>\n━━━━━━━━━━━━━━\n"
+  await safe_edit_text(
+      wait,
+      f"👤 <b>Личный баланс: {h(name)}</b>\n"
+      f"📅 Период: <b>{h(cur_period)}</b>\n"
+      f"⏱ Смен: <b>{metrics['shifts_cnt']}</b> | Отработано за период: <b>{metrics['hrs']:.2f} ч.</b>\n━━━━━━━━━━━━━━\n"
       f"{status}{adv_line}\n\n"
-      f"📊 <b>Накоплено за текущий период:</b>\n"
-      f"• 🎛 Дежурства и пультовые ({len(duty_items)} вых.): <b>{fmt_kzt(duty_sum)}</b>\n"
-      f"• 🚕 Такси: <b>{fmt_kzt(taxi_sum)}</b>\n"
-      f"• 🍔 Обеды: <b>{fmt_kzt(meals_sum)}</b>\n"
-      f"• 🧾 Прочие расходы: <b>{fmt_kzt(other_sum)}</b>\n\n"
+      f"📊 <b>Накоплено за текущий период ({fmt_kzt(metrics['period_total'])}):</b>\n"
+      f"• 🎛 Дежурства и пультовые ({metrics['duties_count']} вых.): <b>{fmt_kzt(metrics['duties_period'])}</b>\n"
+      f"• 🚕 Такси: <b>{fmt_kzt(metrics['taxi_period'])}</b>\n"
+      f"• 🍔 Обеды: <b>{fmt_kzt(metrics['meals_period'])}</b>\n"
+      f"• 🧾 Прочие расходы: <b>{fmt_kzt(metrics['other_period'])}</b>"
+      f"{paid_line}\n\n"
       f"{PAYMENT_NOTICE_HTML}",
       parse_mode="HTML",
   )
@@ -1585,7 +1854,7 @@ async def msg_reqs(m: types.Message):
   reqs = await asyncio.to_thread(read_req)
   kb = IMarkup(inline_keyboard=[[IBtn(text="✏️ Изменить реквизиты", callback_data="edit_reqs")]])
   await m.answer(
-      f"💳 <b>Реквизиты для выплат</b>\n━━━━━━━━━━━━━━\n👤 <b>{name}</b>\n<blockquote><code>{reqs}</code></blockquote>\n"
+      f"💳 <b>Реквизиты для выплат</b>\n━━━━━━━━━━━━━━\n👤 <b>{h(name)}</b>\n<blockquote><code>{h(reqs)}</code></blockquote>\n"
       f"{PAYMENT_NOTICE_HTML}",
       reply_markup=kb, parse_mode="HTML",
   )
@@ -1596,7 +1865,7 @@ async def cb_edit_reqs(c: types.CallbackQuery):
   await c.answer()
   waiting_reqs.add(c.from_user.id)
   kb = IMarkup(inline_keyboard=[[IBtn(text="❌ Отмена", callback_data="cancel_fsm_action")]])
-  await c.message.edit_text("📝 <b>Отправьте номер Kaspi / ИИН одним сообщением:</b>", reply_markup=kb, parse_mode="HTML")
+  await safe_edit_text(c.message, "📝 <b>Отправьте номер Kaspi / ИИН одним сообщением:</b>", reply_markup=kb, parse_mode="HTML")
 
 
 # =====================================================================
@@ -1618,18 +1887,19 @@ async def finish_shift(
   status = "Автозакрытие" if auto else (f"Завершена ({closed_by})" if closed_by else "Завершена")
   await asyncio.to_thread(log_shift_end_sync, shift["id"], end_dt, hours_float, auto, status, shift)
 
+  fed_on_site = bool(shift.get("fed_on_site", False))
   already_credited_blocks = int(shift.get("meals_credited", 0))
   completed_blocks = int(hours_float // SHIFT_INTERVAL_H)
 
   extra_blocks = 0
-  if not auto and completed_blocks > already_credited_blocks:
+  if not auto and not fed_on_site and completed_blocks > already_credited_blocks:
     extra_blocks = completed_blocks - already_credited_blocks
     for b in range(already_credited_blocks + 1, completed_blocks + 1):
       milestone_h = b * SHIFT_INTERVAL_H
       await asyncio.to_thread(
           add_operation_sync,
           shift["date"], "Обеденные", MEAL_AMOUNT, shift["emp"],
-          f"Обеденные ({milestone_h} ч. смены, {shift['comment']})", "К возмещению",
+          f"Обеденные ({milestone_h} ч. смены, {shift['id']}, {shift['comment']})", "К возмещению",
           chat_id=uid,
       )
     shift["meals_credited"] = completed_blocks
@@ -1640,6 +1910,8 @@ async def finish_shift(
     meal_lines.append(f"🍔 <b>Обеденные начислены: +{fmt_kzt(extra_blocks * MEAL_AMOUNT)}!</b>")
   if total_blocks > 0:
     meal_lines.append(f"🍽 <b>Всего обеденных за смену: {fmt_kzt(total_blocks * MEAL_AMOUNT)}</b> ({total_blocks} × 6 ч.)")
+  if fed_on_site:
+    meal_lines.append("🍽 <i>Питание было организовано на площадке — доп. обеденные не начислялись.</i>")
   if auto:
     meal_lines.append("ℹ️ <i>Продление не подтверждено в течение 5 ч. — обеденные за последний период не начислены.</i>")
 
@@ -1647,8 +1919,8 @@ async def finish_shift(
   title = "⏰ <b>Смена закрыта автоматически (не продлена в течение 5 ч.)</b>" if auto else "🔴 <b>Смена завершена и записана в табель!</b>"
   return (
       f"{title}\n━━━━━━━━━━━━━━\n"
-      f"📅 Дата старта: <b>{shift['date']}</b>\n"
-      f"📝 Площадка: <i>{shift['comment']}</i>\n"
+      f"📅 Дата старта: <b>{h(shift['date'])}</b>\n"
+      f"📝 Площадка: <i>{h(shift['comment'])}</i>\n"
       f"🕒 Время: {shift['start'].strftime('%H:%M')} ➔ {end_dt.strftime('%H:%M')}\n"
       f"⏱ Отработано: <b>{h_int} ч. {m_int} мин. ({hours_float:.2f} ч.)</b>"
       f"{meal_info}"
@@ -1660,6 +1932,8 @@ async def shift_timer_loop():
     try:
       now = now_astana()
       for uid, s in list(active_shifts.items()):
+        if s.get("pending_end"):
+          continue
         if s.get("waiting"):
           if now >= s["prompt_at"] + timedelta(hours=SHIFT_TIMEOUT_H):
             txt = await finish_shift(uid, end_dt=s["prompt_at"], auto=True)
@@ -1679,14 +1953,18 @@ async def shift_timer_loop():
               [IBtn(text=f"🟢 Продолжаю работать (+{SHIFT_INTERVAL_H} ч)", callback_data="shift_extend")],
               [IBtn(text="🔴 Завершить смену", callback_data="shift_end_inline")],
           ])
+          meal_hint = (
+              "<i>Питание было на площадке — смена продлится без начисления обеденных.</i>"
+              if s.get("fed_on_site")
+              else f"чтобы начислились обеденные ({fmt_kzt(MEAL_AMOUNT)}).\n<i>При непродлении в течение 5 часов смена закроется автоматически без начисления обеденных.</i>"
+          )
           try:
             await bot.send_message(
                 uid,
                 f"⏰ <b>Прошло {milestone_h} ч. смены!</b>\n━━━━━━━━━━━━━━\n"
-                f"📅 Дата: <b>{s['date']}</b>\n📝 Площадка: {s['comment']}\n\n"
+                f"📅 Дата: <b>{h(s['date'])}</b>\n📝 Площадка: {h(s['comment'])}\n\n"
                 f"Подтвердите продление смены в течение <b>{SHIFT_TIMEOUT_H} часов</b> (до <b>{deadline_str}</b>), "
-                f"чтобы начислились обеденные ({fmt_kzt(MEAL_AMOUNT)}).\n"
-                f"<i>При непродлении в течение 5 часов смена закроется автоматически без начисления обеденных.</i>",
+                f"{meal_hint}",
                 reply_markup=kb, parse_mode="HTML",
             )
           except Exception:
@@ -1702,14 +1980,12 @@ async def period_report_scheduler_loop():
       now = now_astana()
       last_day = calendar.monthrange(now.year, now.month)[1]
 
-      # Напоминание за 1 день до конца периода (14-го и (last_day - 1)-го в 18:00)
       if now.hour == 18 and now.day in (14, last_day - 1):
         cur_period = get_pay_period(now)
         flag = f"rem_{cur_period}"
         if await asyncio.to_thread(check_and_mark_scheduler_flag_sync, flag):
           await send_period_reports_to_all(cur_period, is_final=False)
 
-      # Итоговый отчёт после закрытия периода (1-го и 16-го в 10:00)
       if now.hour == 10 and now.day in (1, 16):
         prev_period = get_previous_pay_period(now)
         flag = f"rep_{prev_period}"
@@ -1727,13 +2003,15 @@ async def msg_end_shift_direct(m: types.Message):
   if uid not in active_shifts:
     return await m.answer("У вас нет активной смены.", reply_markup=main_kb(uid))
   s = active_shifts[uid]
+  if s.get("pending_end"):
+    return await m.answer("⏳ Ваш запрос на завершение смены уже находится на согласовании.", reply_markup=main_kb(uid))
   now = now_astana()
   kb = IMarkup(inline_keyboard=[
       [IBtn(text=f"🔴 Завершить сейчас ({now.strftime('%H:%M')})", callback_data="shift_end_inline")],
       [IBtn(text="🕒 Завершить по времени (забыл закрыть)", callback_data="shift_end_by_time")],
   ])
   await m.answer(
-      f"🔴 <b>Завершение смены ({s['date']}, старт {s['start'].strftime('%H:%M')})</b>\n"
+      f"🔴 <b>Завершение смены ({h(s['date'])}, старт {s['start'].strftime('%H:%M')})</b>\n"
       f"Выберите способ закрытия:",
       reply_markup=kb, parse_mode="HTML",
   )
@@ -1744,7 +2022,7 @@ async def cb_shift_end_inline(c: types.CallbackQuery):
   await c.answer()
   uid = c.from_user.id
   txt = await finish_shift(uid, end_dt=now_astana(), auto=False)
-  await c.message.edit_text(txt or "Смена уже завершена.", parse_mode="HTML")
+  await safe_edit_text(c.message, txt or "Смена уже завершена.", parse_mode="HTML")
   await bot.send_message(uid, "✅ <b>Смена закрыта.</b>", reply_markup=main_kb(uid), parse_mode="HTML")
 
 
@@ -1754,12 +2032,15 @@ async def cb_shift_end_by_time(c: types.CallbackQuery, state: FSMContext):
   uid = c.from_user.id
   s = active_shifts.get(uid)
   if not s:
-    return await c.message.edit_text("⚠️ Активная смена не найдена.")
+    return await safe_edit_text(c.message, "⚠️ Активная смена не найдена.")
+  if s.get("pending_end"):
+    return await safe_edit_text(c.message, "⏳ Запрос на завершение этой смены уже отправлен на согласование.")
   await state.set_state(Form.end_by_time)
   kb = IMarkup(inline_keyboard=[[IBtn(text="❌ Отмена", callback_data="cancel_fsm_action")]])
-  await c.message.edit_text(
+  await safe_edit_text(
+      c.message,
       f"🕒 <b>Завершение смены по фактическому времени</b>\n━━━━━━━━━━━━━━\n"
-      f"📅 Дата старта: <b>{s['date']}</b> | Старт: <b>{s['start'].strftime('%H:%M')}</b>\n\n"
+      f"📅 Дата старта: <b>{h(s['date'])}</b> | Старт: <b>{s['start'].strftime('%H:%M')}</b>\n\n"
       f"Введите время, во сколько вы фактически закончили работу:\n"
       f"<blockquote>Пример: <code>19:00</code> или <code>до 19</code></blockquote>",
       reply_markup=kb, parse_mode="HTML",
@@ -1779,7 +2060,10 @@ async def process_end_by_time(m: types.Message, state: FSMContext):
   if not end_dt:
     return await m.answer("⚠️ Укажите время в формате <code>19:00</code> или <code>19</code>:", parse_mode="HTML")
 
-  if end_dt <= start_dt:
+  if end_dt == start_dt:
+    return await m.answer("⚠️ Время окончания не может совпадать со временем старта:", parse_mode="HTML")
+
+  if end_dt < start_dt:
     end_dt += timedelta(days=1)
 
   now = now_astana()
@@ -1791,25 +2075,24 @@ async def process_end_by_time(m: types.Message, state: FSMContext):
     )
 
   await state.clear()
-  shift_snapshot = active_shifts.pop(uid)
   dur = max(timedelta(0), end_dt - start_dt)
   hours_float = dur.total_seconds() / 3600.0
 
   if is_admin(uid):
-    active_shifts[uid] = shift_snapshot
     txt = await finish_shift(uid, end_dt=end_dt, auto=False)
     return await m.answer(txt, reply_markup=main_kb(uid), parse_mode="HTML")
 
+  s["pending_end"] = True
   rid = f"SE-{random.randint(1000, 9999)}"
   msg_refs = []
   pending_shifts[rid] = {
       "uid": uid,
       "type": "end_by_time",
-      "shift": shift_snapshot,
+      "shift_id": s["id"],
       "end": end_dt,
-      "emp": shift_snapshot["emp"],
-      "date": shift_snapshot["date"],
-      "comment": shift_snapshot["comment"],
+      "emp": s["emp"],
+      "date": s["date"],
+      "comment": s["comment"],
       "msg_refs": msg_refs,
   }
 
@@ -1817,15 +2100,15 @@ async def process_end_by_time(m: types.Message, state: FSMContext):
       IBtn(text="✅ Одобрить время закрытия", callback_data=f"s_appr_end|{rid}"),
       IBtn(text="❌ Отклонить", callback_data=f"s_rej|{rid}"),
   ]])
-  for lid in ENV_ADMIN_IDS | managers:
+  for lid in ENV_ADMIN_IDS | managers | manual_managers:
     try:
       sent = await bot.send_message(
           lid,
           f"🕒 <b>Запрос завершения смены по времени</b>\n━━━━━━━━━━━━━━\n"
-          f"👤 Сотрудник: <b>{shift_snapshot['emp']}</b>\n"
-          f"📅 Дата: <b>{shift_snapshot['date']}</b>\n"
+          f"👤 Сотрудник: <b>{h(s['emp'])}</b>\n"
+          f"📅 Дата: <b>{h(s['date'])}</b>\n"
           f"⏱ Интервал: <b>{start_dt.strftime('%H:%M')} ➔ {end_dt.strftime('%H:%M')}</b> ({hours_float:.2f} ч.)\n"
-          f"📝 Площадка: <i>{shift_snapshot['comment']}</i>",
+          f"📝 Площадка: <i>{h(s['comment'])}</i>",
           reply_markup=kb, parse_mode="HTML",
       )
       msg_refs.append((lid, sent.message_id))
@@ -1851,22 +2134,26 @@ async def msg_shift(m: types.Message):
   else:
     s = active_shifts[uid]
     dur = now_astana() - s["start"]
-    h, mn = int(dur.total_seconds() // 3600), int((dur.total_seconds() % 3600) // 60)
-    btns = [
-        [IBtn(text="🔴 Завершить смену сейчас", callback_data="shift_end_inline")],
-        [IBtn(text="🕒 Завершить по времени (забыл закрыть)", callback_data="shift_end_by_time")],
-    ]
-    if s.get("waiting"):
-      btns.insert(0, [IBtn(text=f"🟢 Продлить смену (+{SHIFT_INTERVAL_H} ч)", callback_data="shift_extend")])
+    h_int, mn = int(dur.total_seconds() // 3600), int((dur.total_seconds() % 3600) // 60)
+    btns = []
+    if not s.get("pending_end"):
+      btns = [
+          [IBtn(text="🔴 Завершить смену сейчас", callback_data="shift_end_inline")],
+          [IBtn(text="🕒 Завершить по времени (забыл закрыть)", callback_data="shift_end_by_time")],
+      ]
+      if s.get("waiting"):
+        btns.insert(0, [IBtn(text=f"🟢 Продлить смену (+{SHIFT_INTERVAL_H} ч)", callback_data="shift_extend")])
     credited_cnt = int(s.get("meals_credited", 0))
     meal_status = f" (🍔 <i>Обедов начислено: {credited_cnt}</i>)" if credited_cnt > 0 else ""
+    fed_status = "\n🍽 <i>Питание организовано на площадке (без доп. обедных)</i>" if s.get("fed_on_site") else ""
+    pending_status = "\n⏳ <i>Запрос на закрытие по времени ожидает согласования</i>" if s.get("pending_end") else ""
     await m.answer(
-        f"🟢 <b>Смена активна ({s['id']})</b>{meal_status}\n━━━━━━━━━━━━━━\n"
-        f"📅 Дата: <b>{s['date']}</b>\n"
-        f"📝 Площадка: <i>{s['comment']}</i>\n"
-        f"🕒 Старт: <b>{s['start'].strftime('%H:%M')}</b> (в работе: {h} ч. {mn} мин.)\n"
-        f"⏰ Следующая отметка 6 ч.: {s['next_check'].strftime('%H:%M')}",
-        reply_markup=IMarkup(inline_keyboard=btns), parse_mode="HTML",
+        f"🟢 <b>Смена активна ({h(s['id'])})</b>{meal_status}\n━━━━━━━━━━━━━━\n"
+        f"📅 Дата: <b>{h(s['date'])}</b>\n"
+        f"📝 Площадка: <i>{h(s['comment'])}</i>\n"
+        f"🕒 Старт: <b>{s['start'].strftime('%H:%M')}</b> (в работе: {h_int} ч. {mn} мин.)\n"
+        f"⏰ Следующая отметка 6 ч.: {s['next_check'].strftime('%H:%M')}{fed_status}{pending_status}",
+        reply_markup=IMarkup(inline_keyboard=btns) if btns else None, parse_mode="HTML",
     )
 
 
@@ -1875,21 +2162,25 @@ async def cb_smode(c: types.CallbackQuery, state: FSMContext):
   await c.answer()
   mode = c.data.split("|")[1]
 
+  if mode in ("now", "retro") and c.from_user.id in active_shifts:
+    return await safe_edit_text(c.message, "⚠️ У вас уже есть активная смена. Сначала завершите её.")
+
   if mode == "now":
     today_str = now_astana().strftime("%d.%m.%Y")
     await state.update_data(date=today_str)
     await state.set_state(Form.shift_comment)
     kb = IMarkup(inline_keyboard=[[IBtn(text="❌ Отмена", callback_data="cancel_fsm_action")]])
-    await c.message.edit_text(
+    await safe_edit_text(
+        c.message,
         f"🟢 <b>Старт смены: Сегодня ({today_str})</b>\n\n"
         f"📝 <b>Напишите короткий комментарий (площадка / задача):</b>\n"
         f"<blockquote>Например: <code>Склад погрузка</code> или <code>Концертный зал</code></blockquote>",
         reply_markup=kb, parse_mode="HTML",
     )
   elif mode == "retro_full":
-    await c.message.edit_text("📅 <b>Выберите дату завершенной смены:</b>", reply_markup=date_picker_kb("s_retro_full"), parse_mode="HTML")
+    await safe_edit_text(c.message, "📅 <b>Выберите дату завершенной смены:</b>", reply_markup=date_picker_kb("s_retro_full"), parse_mode="HTML")
   else:
-    await c.message.edit_text("📅 <b>Выберите дату, когда началась смена:</b>", reply_markup=date_picker_kb("s_retro"), parse_mode="HTML")
+    await safe_edit_text(c.message, "📅 <b>Выберите дату, когда началась смена:</b>", reply_markup=date_picker_kb("s_retro"), parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "shift_extend")
@@ -1898,34 +2189,58 @@ async def cb_shift_extend(c: types.CallbackQuery):
   s = active_shifts.get(uid)
   if not s:
     return await c.answer("Смена уже закрыта", show_alert=True)
+  if not s.get("waiting"):
+    return await c.answer("Продление уже подтверждено!", show_alert=True)
 
   now = now_astana()
   base_point = s.get("prompt_at") or now
-  if s.get("waiting") and now >= base_point + timedelta(hours=SHIFT_TIMEOUT_H):
+  if now >= base_point + timedelta(hours=SHIFT_TIMEOUT_H):
+    await c.answer()
     txt = await finish_shift(uid, end_dt=base_point, auto=True)
-    return await c.message.edit_text(txt or "Время на продление (5 ч.) истекло, смена закрыта.", parse_mode="HTML")
+    return await safe_edit_text(c.message, txt or "Время на продление (5 ч.) истекло, смена закрыта.", parse_mode="HTML")
 
   await c.answer(f"Продлено на {SHIFT_INTERVAL_H} часов!")
   s["waiting"] = False
-  s["meals_credited"] = int(s.get("meals_credited", 0)) + 1
-  block_num = s["meals_credited"]
-  milestone_h = block_num * SHIFT_INTERVAL_H
 
-  next_milestone = base_point + timedelta(hours=SHIFT_INTERVAL_H)
+  already_credited = int(s.get("meals_credited", 0))
+  elapsed_h = max(0.0, (now - s["start"]).total_seconds() / 3600.0)
+  target_blocks = max(already_credited + 1, int(elapsed_h // SHIFT_INTERVAL_H))
+  newly_credited = target_blocks - already_credited
+
+  if s.get("fed_on_site"):
+    next_milestone = s["start"] + timedelta(hours=(target_blocks + 1) * SHIFT_INTERVAL_H)
+    if next_milestone <= now:
+      next_milestone = now + timedelta(hours=SHIFT_INTERVAL_H)
+    s["next_check"] = next_milestone
+    return await safe_edit_text(
+        c.message,
+        f"✅ <b>Смена продлена (+{SHIFT_INTERVAL_H} ч.)!</b>\n━━━━━━━━━━━━━━\n"
+        f"🍽 <i>Питание организовано на площадке — обеденные 2 500 ₸ не начисляются.</i>\n"
+        f"⏰ Следующая проверка в <b>{s['next_check'].strftime('%H:%M')}</b>.",
+        parse_mode="HTML",
+    )
+
+  for b in range(already_credited + 1, target_blocks + 1):
+    milestone_h = b * SHIFT_INTERVAL_H
+    await asyncio.to_thread(
+        add_operation_sync,
+        s["date"], "Обеденные", MEAL_AMOUNT, s["emp"],
+        f"Обеденные ({milestone_h} ч. смены, {s['id']}, {s['comment']})", "К возмещению",
+        chat_id=uid,
+    )
+
+  s["meals_credited"] = target_blocks
+  next_milestone = s["start"] + timedelta(hours=(target_blocks + 1) * SHIFT_INTERVAL_H)
   if next_milestone <= now:
     next_milestone = now + timedelta(hours=SHIFT_INTERVAL_H)
   s["next_check"] = next_milestone
 
-  await asyncio.to_thread(
-      add_operation_sync,
-      s["date"], "Обеденные", MEAL_AMOUNT, s["emp"],
-      f"Обеденные ({milestone_h} ч. смены, {s['comment']})", "К возмещению",
-      chat_id=uid,
-  )
-
-  await c.message.edit_text(
+  credited_sum = newly_credited * MEAL_AMOUNT
+  total_milestone_h = target_blocks * SHIFT_INTERVAL_H
+  await safe_edit_text(
+      c.message,
       f"✅ <b>Смена продлена (+{SHIFT_INTERVAL_H} ч.)!</b>\n━━━━━━━━━━━━━━\n"
-      f"🍔 <b>Обеденные начислены: +{fmt_kzt(MEAL_AMOUNT)}</b> (за {milestone_h} ч. смены)\n"
+      f"🍔 <b>Обеденные начислены: +{fmt_kzt(credited_sum)}</b> (за {total_milestone_h} ч. смены)\n"
       f"⏰ Следующая проверка в <b>{s['next_check'].strftime('%H:%M')}</b>.",
       parse_mode="HTML",
   )
@@ -1935,6 +2250,12 @@ async def cb_shift_extend(c: types.CallbackQuery):
 async def process_shift_comment(m: types.Message, state: FSMContext):
   data = await state.get_data()
   await state.clear()
+  if not data or "date" not in data:
+    return await m.answer("⚠️ Сессия устарела. Нажмите «⏱ Моя смена» заново.", reply_markup=main_kb(m.from_user.id))
+
+  if m.from_user.id in active_shifts:
+    return await m.answer("⚠️ У вас уже есть активная смена.", reply_markup=main_kb(m.from_user.id))
+
   now = now_astana()
   nxt = now + timedelta(hours=SHIFT_INTERVAL_H)
   emp = await get_emp(m.from_user)
@@ -1944,13 +2265,13 @@ async def process_shift_comment(m: types.Message, state: FSMContext):
   active_shifts[m.from_user.id] = {
       "id": shift_id, "date": data["date"], "start": now, "emp": emp,
       "comment": comment, "next_check": nxt, "waiting": False, "prompt_at": None,
-      "meals_credited": 0, "uid": m.from_user.id,
+      "meals_credited": 0, "fed_on_site": False, "pending_end": False, "uid": m.from_user.id,
   }
   await asyncio.to_thread(log_shift_start_sync, shift_id, data["date"], emp, now, comment, m.from_user.id)
 
   await m.answer(
       f"🟢 <b>Смена начата и внесена в таблицу!</b>\n━━━━━━━━━━━━━━\n"
-      f"📅 Дата: <b>{data['date']}</b>\n📝 Площадка: <i>{comment}</i>\n"
+      f"📅 Дата: <b>{h(data['date'])}</b>\n📝 Площадка: <i>{h(comment)}</i>\n"
       f"🕒 Старт: <b>{now.strftime('%H:%M')}</b> (через 6 ч., в {nxt.strftime('%H:%M')}, придёт запрос продления и начисления обеденных)",
       reply_markup=main_kb(m.from_user.id), parse_mode="HTML",
   )
@@ -1960,7 +2281,11 @@ async def process_shift_comment(m: types.Message, state: FSMContext):
 @dp.message(Form.retro_time, F.text)
 async def process_retro_time(m: types.Message, state: FSMContext):
   data = await state.get_data()
-  date_str = data.get("date", now_astana().strftime("%d.%m.%Y"))
+  if not data or "date" not in data:
+    await state.clear()
+    return await m.answer("⚠️ Сессия устарела. Нажмите «⏱ Моя смена» заново.", reply_markup=main_kb(m.from_user.id))
+
+  date_str = data["date"]
   text = m.text.strip().lower()
 
   try:
@@ -2003,6 +2328,9 @@ async def process_retro_time(m: types.Message, state: FSMContext):
 async def process_retro_comment(m: types.Message, state: FSMContext):
   data = await state.get_data()
   await state.clear()
+  if not data or "retro_iso" not in data:
+    return await m.answer("⚠️ Сессия устарела. Нажмите «⏱ Моя смена» заново.", reply_markup=main_kb(m.from_user.id))
+
   target = datetime.fromisoformat(data["retro_iso"])
   date_str = data["date"]
   comment = m.text.strip()
@@ -2021,14 +2349,14 @@ async def process_retro_comment(m: types.Message, state: FSMContext):
       IBtn(text="✅ Одобрить", callback_data=f"s_appr|{rid}"),
       IBtn(text="❌ Отклонить", callback_data=f"s_rej|{rid}"),
   ]])
-  for lid in ENV_ADMIN_IDS | managers:
+  for lid in ENV_ADMIN_IDS | managers | manual_managers:
     try:
       sent = await bot.send_message(
           lid,
           f"⚠️ <b>Запрос старта смены (задним числом)</b>\n━━━━━━━━━━━━━━\n"
-          f"👤 Сотрудник: <b>{emp}</b>\n📅 Дата: <b>{date_str}</b>\n"
+          f"👤 Сотрудник: <b>{h(emp)}</b>\n📅 Дата: <b>{h(date_str)}</b>\n"
           f"🕒 Фактический старт: <b>{target.strftime('%H:%M')}</b>\n"
-          f"📝 Площадка: <i>{comment}</i>",
+          f"📝 Площадка: <i>{h(comment)}</i>",
           reply_markup=kb, parse_mode="HTML",
       )
       msg_refs.append((lid, sent.message_id))
@@ -2036,7 +2364,7 @@ async def process_retro_comment(m: types.Message, state: FSMContext):
       pass
 
   await m.answer(
-      f"⏳ Запрос на начало смены с <b>{target.strftime('%d.%m.%Y в %H:%M')}</b> ({comment}) отправлен на согласование.",
+      f"⏳ Запрос на начало смены с <b>{target.strftime('%d.%m.%Y в %H:%M')}</b> ({h(comment)}) отправлен на согласование.",
       reply_markup=main_kb(m.from_user.id), parse_mode="HTML",
   )
 
@@ -2045,7 +2373,11 @@ async def process_retro_comment(m: types.Message, state: FSMContext):
 @dp.message(Form.retro_full_time, F.text)
 async def process_retro_full_time(m: types.Message, state: FSMContext):
   data = await state.get_data()
-  date_str = data.get("date", now_astana().strftime("%d.%m.%Y"))
+  if not data or "date" not in data:
+    await state.clear()
+    return await m.answer("⚠️ Сессия устарела. Нажмите «⏱ Моя смена» заново.", reply_markup=main_kb(m.from_user.id))
+
+  date_str = data["date"]
 
   try:
     base_date = datetime.strptime(date_str, "%d.%m.%Y").date()
@@ -2055,8 +2387,17 @@ async def process_retro_full_time(m: types.Message, state: FSMContext):
   start_dt, end_dt = parse_time_range(m.text, base_date)
   if not start_dt or not end_dt:
     return await m.answer(
-        "⚠️ <b>Укажите интервал времени (начало и конец).</b>\n"
-        "Пример: <code>с 6 до 19</code> или <code>06:00 - 19:00</code>:", parse_mode="HTML"
+        "⚠️ <b>Укажите корректный интервал времени (начало и конец, не совпадающие).</b>\n"
+        "Пример: <code>с 6 до 19</code>, <code>06:00 - 19:00</code> или ночная <code>22:00 - 04:00</code>:",
+        parse_mode="HTML",
+    )
+
+  now = now_astana()
+  if end_dt > now + timedelta(minutes=5):
+    return await m.answer(
+        f"⚠️ Время окончания смены (<b>{end_dt.strftime('%d.%m %H:%M')}</b>) не может быть в будущем!\n"
+        "Введите фактическое время отработанной смены:",
+        parse_mode="HTML",
     )
 
   await state.update_data(date=date_str, start_iso=start_dt.isoformat(), end_iso=end_dt.isoformat())
@@ -2066,10 +2407,11 @@ async def process_retro_full_time(m: types.Message, state: FSMContext):
   dur = max(timedelta(0), end_dt - start_dt)
   hours_float = dur.total_seconds() / 3600.0
   blocks = int(hours_float // SHIFT_INTERVAL_H)
+  overnight_tag = " (переход через ночь)" if end_dt.date() > start_dt.date() else ""
   meal_hint = f"\n🍔 <i>Будут начислены обеденные: {fmt_kzt(blocks * MEAL_AMOUNT)} ({blocks} × 6 ч.)</i>" if blocks > 0 else ""
 
   await m.answer(
-      f"🕒 Время: <b>{start_dt.strftime('%H:%M')} до {end_dt.strftime('%H:%M')}</b> ({hours_float:.2f} ч.){meal_hint}\n\n"
+      f"🕒 Время: <b>{start_dt.strftime('%H:%M')} до {end_dt.strftime('%H:%M')}</b>{overnight_tag} ({hours_float:.2f} ч.){meal_hint}\n\n"
       f"📝 <b>Напишите комментарий к этой смене (площадка / задача):</b>",
       reply_markup=kb, parse_mode="HTML",
   )
@@ -2079,6 +2421,8 @@ async def process_retro_full_time(m: types.Message, state: FSMContext):
 async def process_retro_full_comment(m: types.Message, state: FSMContext):
   data = await state.get_data()
   await state.clear()
+  if not data or "start_iso" not in data or "end_iso" not in data:
+    return await m.answer("⚠️ Сессия устарела. Нажмите «⏱ Моя смена» заново.", reply_markup=main_kb(m.from_user.id))
 
   start_dt = datetime.fromisoformat(data["start_iso"])
   end_dt = datetime.fromisoformat(data["end_iso"])
@@ -2100,18 +2444,21 @@ async def process_retro_full_comment(m: types.Message, state: FSMContext):
   blocks = int(hours_float // SHIFT_INTERVAL_H)
   meal_hint = f"\n🍔 <i>Обеденные: {fmt_kzt(blocks * MEAL_AMOUNT)} ({blocks} × 6 ч.)</i>" if blocks > 0 else ""
 
-  kb = IMarkup(inline_keyboard=[[
-      IBtn(text="✅ Одобрить смену", callback_data=f"s_appr_full|{rid}"),
-      IBtn(text="❌ Отклонить", callback_data=f"s_rej|{rid}"),
-  ]])
-  for lid in ENV_ADMIN_IDS | managers:
+  for lid in ENV_ADMIN_IDS | managers | manual_managers:
+    rows_kb = [[
+        IBtn(text="✅ Одобрить смену", callback_data=f"s_appr_full|{rid}"),
+        IBtn(text="❌ Отклонить", callback_data=f"s_rej|{rid}"),
+    ]]
+    if is_admin(lid) and blocks > 0:
+      rows_kb.insert(1, [IBtn(text="🍽 Одобрить (без обедных — кормили)", callback_data=f"s_appr_full_nomeal|{rid}")])
+    kb = IMarkup(inline_keyboard=rows_kb)
     try:
       sent = await bot.send_message(
           lid,
           f"⚠️ <b>Запрос ПОЛНОЙ смены (задним числом)</b>\n━━━━━━━━━━━━━━\n"
-          f"👤 Сотрудник: <b>{emp}</b>\n📅 Дата: <b>{date_str}</b>\n"
+          f"👤 Сотрудник: <b>{h(emp)}</b>\n📅 Дата: <b>{h(date_str)}</b>\n"
           f"🕒 Время: <b>{start_dt.strftime('%H:%M')} до {end_dt.strftime('%H:%M')}</b> ({hours_float:.2f} ч.)\n"
-          f"📝 Площадка: <i>{comment}</i>{meal_hint}",
+          f"📝 Площадка: <i>{h(comment)}</i>{meal_hint}",
           reply_markup=kb, parse_mode="HTML",
       )
       msg_refs.append((lid, sent.message_id))
@@ -2119,28 +2466,44 @@ async def process_retro_full_comment(m: types.Message, state: FSMContext):
       pass
 
   await m.answer(
-      f"⏳ Запрос на смену <b>{start_dt.strftime('%H:%M')} до {end_dt.strftime('%H:%M')}</b> ({date_str}) отправлен на согласование.",
+      f"⏳ Запрос на смену <b>{start_dt.strftime('%H:%M')} до {end_dt.strftime('%H:%M')}</b> ({h(date_str)}) отправлен на согласование.",
       reply_markup=main_kb(m.from_user.id), parse_mode="HTML",
   )
 
 
 # --- ОБРАБОТЧИКИ ОДОБРЕНИЯ / ОТКЛОНЕНИЯ СМЕН ---
-@dp.callback_query(F.data.startswith(("s_appr|", "s_appr_full|", "s_appr_end|", "s_rej|")))
+@dp.callback_query(F.data.startswith(("s_appr|", "s_appr_full|", "s_appr_full_nomeal|", "s_appr_end|", "s_rej|")))
 async def cb_retro_decision(c: types.CallbackQuery):
   if not is_staff_lead(c.from_user.id):
     return await c.answer("Только для Управляющих!", show_alert=True)
-  await c.answer()
 
   action_parts = c.data.split("|")
   act, rid = action_parts[0], action_parts[1]
+
+  if act == "s_appr_full_nomeal" and not is_admin(c.from_user.id):
+    return await c.answer("Доступно только Главному Администратору (ADMIN_IDS)!", show_alert=True)
+
+  await c.answer()
   req = pending_shifts.pop(rid, None)
   if not req:
-    return await c.message.edit_text("Запрос уже обработан.")
+    return await safe_edit_text(c.message, "Запрос уже обработан.")
 
   actor_name = c.from_user.full_name or "Администратор"
   msg_refs = req.get("msg_refs", [])
 
   if act == "s_appr":
+    if req["uid"] in active_shifts:
+      await safe_edit_text(
+          c.message,
+          f"⚠️ У <b>{h(req['emp'])}</b> уже открыта активная смена. Сначала завершите её.",
+          parse_mode="HTML",
+      )
+      await broadcast_decision_to_admins(
+          msg_refs, "⚠️ Отменено (уже есть активная смена)", c.from_user.id, actor_name,
+          f"Старт смены — {h(req['emp'])}",
+      )
+      return
+
     start_time = req["start"]
     now = now_astana()
     shift_id = f"SH-{random.randint(10000, 99999)}"
@@ -2154,23 +2517,26 @@ async def cb_retro_decision(c: types.CallbackQuery):
         "comment": req["comment"], "next_check": next_check,
         "waiting": need_confirm, "prompt_at": (now if need_confirm else None),
         "meals_credited": 0,
+        "fed_on_site": False,
+        "pending_end": False,
         "uid": req["uid"],
     }
     await asyncio.to_thread(log_shift_start_sync, shift_id, req["date"], req["emp"], start_time, req["comment"], req["uid"])
 
-    decision_txt = f"✅ Одобрено ({actor_name})"
-    await c.message.edit_text(
-        f"{decision_txt}\n👤 Сотрудник: <b>{req['emp']}</b> | Старт: {req['date']} {start_time.strftime('%H:%M')}",
+    decision_txt = f"✅ Одобрено ({h(actor_name)})"
+    await safe_edit_text(
+        c.message,
+        f"{decision_txt}\n👤 Сотрудник: <b>{h(req['emp'])}</b> | Старт: {h(req['date'])} {start_time.strftime('%H:%M')}",
         parse_mode="HTML",
     )
     await broadcast_decision_to_admins(
         msg_refs, decision_txt, c.from_user.id, actor_name,
-        f"Старт смены — {req['emp']} ({req['date']} {start_time.strftime('%H:%M')})",
+        f"Старт смены — {h(req['emp'])} ({h(req['date'])} {start_time.strftime('%H:%M')})",
     )
     try:
       await bot.send_message(
           req["uid"],
-          f"✅ <b>Старт смены задним числом одобрен ({actor_name})!</b>\n📅 {req['date']} в {start_time.strftime('%H:%M')}",
+          f"✅ <b>Старт смены задним числом одобрен ({h(actor_name)})!</b>\n📅 {h(req['date'])} в {start_time.strftime('%H:%M')}",
           reply_markup=main_kb(req["uid"]), parse_mode="HTML",
       )
       if need_confirm:
@@ -2190,7 +2556,8 @@ async def cb_retro_decision(c: types.CallbackQuery):
     except Exception:
       pass
 
-  elif act == "s_appr_full":
+  elif act in ("s_appr_full", "s_appr_full_nomeal"):
+    skip_meals = (act == "s_appr_full_nomeal")
     shift_id = f"SH-{random.randint(10000, 99999)}"
     await asyncio.to_thread(log_full_completed_shift_sync, shift_id, req["date"], req["emp"], req["start"], req["end"], req["comment"], req["uid"])
 
@@ -2199,83 +2566,97 @@ async def cb_retro_decision(c: types.CallbackQuery):
     blocks = int(hrs // SHIFT_INTERVAL_H)
 
     meal_addon = ""
-    if blocks > 0:
+    if skip_meals:
+      meal_addon = " (без обедных — питание на площадке)"
+    elif blocks > 0:
       for b in range(1, blocks + 1):
         milestone_h = b * SHIFT_INTERVAL_H
         await asyncio.to_thread(
             add_operation_sync,
             req["date"], "Обеденные", MEAL_AMOUNT, req["emp"],
-            f"Обеденные ({milestone_h} ч. смены, {req['comment']})", "К возмещению",
+            f"Обеденные ({milestone_h} ч. смены, {shift_id}, {req['comment']})", "К возмещению",
             chat_id=req["uid"],
         )
       meal_addon = f" и начислены обеденные: {fmt_kzt(blocks * MEAL_AMOUNT)} ({blocks} × 6 ч.)"
 
-    decision_txt = f"✅ Одобрено ({actor_name})"
-    await c.message.edit_text(
-        f"{decision_txt}\n👤 Полная смена <b>{req['emp']}</b> ({req['start'].strftime('%H:%M')} до {req['end'].strftime('%H:%M')}, {hrs:.2f} ч.) зачислена в табель{meal_addon}!",
+    decision_txt = f"✅ Одобрено ({h(actor_name)})"
+    await safe_edit_text(
+        c.message,
+        f"{decision_txt}\n👤 Полная смена <b>{h(req['emp'])}</b> ({req['start'].strftime('%H:%M')} до {req['end'].strftime('%H:%M')}, {hrs:.2f} ч.) зачислена в табель{meal_addon}!",
         parse_mode="HTML",
     )
     await broadcast_decision_to_admins(
         msg_refs, decision_txt, c.from_user.id, actor_name,
-        f"Полная смена — {req['emp']} ({req['date']}, {hrs:.2f} ч.)",
+        f"Полная смена — {h(req['emp'])} ({h(req['date'])}, {hrs:.2f} ч.{meal_addon})",
     )
     try:
+      user_meal_line = (
+          "\n🍽 <i>Питание было организовано на площадке — доп. обеденные не начислялись.</i>"
+          if skip_meals
+          else (f"\n🍔 <b>Обеденные начислены: +{fmt_kzt(blocks * MEAL_AMOUNT)}</b>" if meal_addon else "")
+      )
       await bot.send_message(
           req["uid"],
-          f"✅ <b>Ваша завершенная смена одобрена ({actor_name})!</b>\n"
-          f"📅 {req['date']} ({req['start'].strftime('%H:%M')} до {req['end'].strftime('%H:%M')}, {hrs:.2f} ч.)\n"
-          f"⏱ Часы добавлены в табель" + (f"\n🍔 <b>Обеденные начислены: +{fmt_kzt(blocks * MEAL_AMOUNT)}</b>" if meal_addon else ""),
+          f"✅ <b>Ваша завершенная смена одобрена ({h(actor_name)})!</b>\n"
+          f"📅 {h(req['date'])} ({req['start'].strftime('%H:%M')} до {req['end'].strftime('%H:%M')}, {hrs:.2f} ч.)\n"
+          f"⏱ Часы добавлены в табель{user_meal_line}",
           reply_markup=main_kb(req["uid"]), parse_mode="HTML",
       )
     except Exception:
       pass
 
   elif act == "s_appr_end":
-    shift_snapshot = req["shift"]
+    live_shift = active_shifts.get(req["uid"])
+    if not live_shift or live_shift["id"] != req["shift_id"]:
+      await safe_edit_text(c.message, "⚠️ Эта смена уже была закрыта ранее.")
+      return
     end_dt = req["end"]
-    active_shifts[req["uid"]] = shift_snapshot
-    dur = max(timedelta(0), end_dt - shift_snapshot["start"])
+    dur = max(timedelta(0), end_dt - live_shift["start"])
     hrs = dur.total_seconds() / 3600.0
     txt = await finish_shift(
         req["uid"], end_dt=end_dt, auto=False,
         closed_by=actor_name,
     )
 
-    decision_txt = f"✅ Одобрено закрытие по времени ({actor_name})"
-    await c.message.edit_text(
-        f"{decision_txt}\n👤 Сотрудник: <b>{req['emp']}</b> | До {end_dt.strftime('%H:%M')} ({hrs:.2f} ч.)",
+    decision_txt = f"✅ Одобрено закрытие по времени ({h(actor_name)})"
+    await safe_edit_text(
+        c.message,
+        f"{decision_txt}\n👤 Сотрудник: <b>{h(req['emp'])}</b> | До {end_dt.strftime('%H:%M')} ({hrs:.2f} ч.)",
         parse_mode="HTML",
     )
     await broadcast_decision_to_admins(
         msg_refs, decision_txt, c.from_user.id, actor_name,
-        f"Закрытие смены по времени — {req['emp']} (до {end_dt.strftime('%H:%M')}, {hrs:.2f} ч.)",
+        f"Закрытие смены по времени — {h(req['emp'])} (до {end_dt.strftime('%H:%M')}, {hrs:.2f} ч.)",
     )
     try:
       await bot.send_message(
           req["uid"],
-          f"✅ <b>Закрытие смены по времени одобрено ({actor_name})!</b>\n\n{txt}",
+          f"✅ <b>Закрытие смены по времени одобрено ({h(actor_name)})!</b>\n\n{txt}",
           reply_markup=main_kb(req["uid"]), parse_mode="HTML",
       )
     except Exception:
       pass
 
   else:
-    if req.get("type") == "end_by_time" and req.get("shift"):
-      active_shifts[req["uid"]] = req["shift"]
+    if req.get("type") == "end_by_time":
+      live_shift = active_shifts.get(req["uid"])
+      if live_shift and live_shift["id"] == req.get("shift_id"):
+        live_shift["pending_end"] = False
 
-    decision_txt = f"❌ Отклонено ({actor_name})"
-    await c.message.edit_text(
-        f"{decision_txt}\n👤 Запрос сотрудника <b>{req['emp']}</b> ({req['date']}) отклонен.",
+    decision_txt = f"❌ Отклонено ({h(actor_name)})"
+    await safe_edit_text(
+        c.message,
+        f"{decision_txt}\n👤 Запрос сотрудника <b>{h(req['emp'])}</b> ({h(req['date'])}) отклонен.",
         parse_mode="HTML",
     )
     await broadcast_decision_to_admins(
         msg_refs, decision_txt, c.from_user.id, actor_name,
-        f"Запрос по смене — {req['emp']} ({req['date']})",
+        f"Запрос по смене — {h(req['emp'])} ({h(req['date'])})",
     )
     try:
       await bot.send_message(
           req["uid"],
-          f"❌ <b>Ваш запрос по смене ({req['date']}) отклонен ({actor_name}).</b>",
+          f"❌ <b>Ваш запрос по смене ({h(req['date'])}) отклонен ({h(actor_name)}).</b>",
           reply_markup=main_kb(req["uid"]),
           parse_mode="HTML",
       )
@@ -2296,9 +2677,7 @@ async def msg_duty_menu(m: types.Message):
     await asyncio.to_thread(load_duty_rates_sync)
 
   cur_period = get_pay_period(now_astana())
-  (_, items) = await asyncio.to_thread(get_debts_sync, emp, uid)
-  duty_items = [x for x in items if x["cat"] == "Прочие расходы" and x["amount"] > 0 and x["period"] == cur_period and is_duty_operation(x["comment"])]
-  duty_accrued = sum(x["amount"] for x in duty_items)
+  metrics = await asyncio.to_thread(get_employee_period_metrics_sync, emp, uid, cur_period)
 
   kb = []
   for code, role_name in DUTY_ROLES:
@@ -2309,8 +2688,8 @@ async def msg_duty_menu(m: types.Message):
 
   await m.answer(
       f"🎛 <b>Дежурство и смены по ролям</b>\n━━━━━━━━━━━━━━\n"
-      f"👤 Сотрудник: <b>{emp}</b>\n"
-      f"💰 Накоплено по ставкам дежурств за период: <b>{fmt_kzt(duty_accrued)}</b> ({len(duty_items)} вых.)\n\n"
+      f"👤 Сотрудник: <b>{h(emp)}</b>\n"
+      f"💰 Накоплено по ставкам дежурств за период: <b>{fmt_kzt(metrics['duties_period'])}</b> ({metrics['duties_count']} вых.)\n\n"
       f"Выберите тип выхода (показаны ваши персональные ставки):",
       reply_markup=IMarkup(inline_keyboard=kb),
       parse_mode="HTML",
@@ -2330,8 +2709,9 @@ async def cb_duty_role_selected(c: types.CallbackQuery, state: FSMContext):
 
   await state.update_data(duty_role=role_name, duty_rate=cur_rate)
   rate_hint = f" (ваша ставка: <b>{fmt_kzt(cur_rate)}</b>)" if cur_rate > 0 else ""
-  await c.message.edit_text(
-      f"🎛 <b>{role_name}</b>{rate_hint}\n\n"
+  await safe_edit_text(
+      c.message,
+      f"🎛 <b>{h(role_name)}</b>{rate_hint}\n\n"
       f"📅 <b>Выберите дату работы:</b>",
       reply_markup=date_picker_kb("duty"),
       parse_mode="HTML",
@@ -2342,6 +2722,8 @@ async def cb_duty_role_selected(c: types.CallbackQuery, state: FSMContext):
 async def process_duty_comment(m: types.Message, state: FSMContext):
   data = await state.get_data()
   await state.clear()
+  if not data or "duty_role" not in data or "date" not in data:
+    return await m.answer("⚠️ Сессия устарела. Нажмите «🎛 Дежурство» заново.", reply_markup=main_kb(m.from_user.id))
 
   uid = m.from_user.id
   role_name = data["duty_role"]
@@ -2374,11 +2756,11 @@ async def process_duty_comment(m: types.Message, state: FSMContext):
     try:
       sent = await bot.send_message(
           aid,
-          f"🎛 <b>Запрос начисления: {role_name}</b>\n━━━━━━━━━━━━━━\n"
-          f"👤 Сотрудник: <b>{emp}</b>\n"
-          f"📅 Дата: <b>{date_str}</b>\n"
+          f"🎛 <b>Запрос начисления: {h(role_name)}</b>\n━━━━━━━━━━━━━━\n"
+          f"👤 Сотрудник: <b>{h(emp)}</b>\n"
+          f"📅 Дата: <b>{h(date_str)}</b>\n"
           f"{rate_line}"
-          f"📝 Площадка / проект: <i>{comment}</i>\n\n"
+          f"📝 Площадка / проект: <i>{h(comment)}</i>\n\n"
           f"<i>При одобрении сумма добавится в личный баланс сотрудника.</i>",
           reply_markup=kb,
           parse_mode="HTML",
@@ -2389,7 +2771,7 @@ async def process_duty_comment(m: types.Message, state: FSMContext):
 
   user_rate_txt = f" ({fmt_kzt(rate)})" if rate > 0 else ""
   await m.answer(
-      f"⏳ <b>Запрос «{role_name}»{user_rate_txt} за {date_str} отправлен на одобрение!</b>",
+      f"⏳ <b>Запрос «{h(role_name)}»{user_rate_txt} за {h(date_str)} отправлен на одобрение!</b>",
       reply_markup=main_kb(uid),
       parse_mode="HTML",
   )
@@ -2404,7 +2786,7 @@ async def cb_duty_decision(c: types.CallbackQuery, state: FSMContext):
   act, did = c.data.split("|")
   req = pending_duties.get(did)
   if not req:
-    return await c.message.edit_text("Запрос уже обработан.")
+    return await safe_edit_text(c.message, "Запрос уже обработан.")
 
   actor_name = c.from_user.full_name or "Администратор"
 
@@ -2413,9 +2795,9 @@ async def cb_duty_decision(c: types.CallbackQuery, state: FSMContext):
     await state.set_state(Form.duty_edit_rate)
     kb = IMarkup(inline_keyboard=[[IBtn(text="❌ Отмена", callback_data="cancel_fsm_action")]])
     return await c.message.answer(
-        f"✏️ <b>Сумма начисления: {req['role']} — {req['emp']}</b>\n"
+        f"✏️ <b>Сумма начисления: {h(req['role'])} — {h(req['emp'])}</b>\n"
         f"Текущая ставка: <code>{fmt_kzt(req['rate'])}</code>\n\n"
-        f"Введите сумму числом (например, <code>50000</code> или <code>50 000т</code> — она зачислится в личный баланс и <b>сохранится для {req['emp']} на будущие добавления</b>):",
+        f"Введите сумму числом (например, <code>50000</code> или <code>50 000т</code> — она зачислится в личный баланс и <b>сохранится для {h(req['emp'])} на будущие добавления</b>):",
         reply_markup=kb,
         parse_mode="HTML",
     )
@@ -2431,38 +2813,40 @@ async def cb_duty_decision(c: types.CallbackQuery, state: FSMContext):
         "К возмещению", None, None, req["uid"],
     )
 
-    decision_txt = f"✅ Одобрено ({fmt_kzt(req['rate'])}) — {actor_name}"
-    await c.message.edit_text(
-        f"{decision_txt}\n👤 {req['emp']} | {req['role']} ({req['date']})\n📋 Добавлено в личный баланс.",
+    decision_txt = f"✅ Одобрено ({fmt_kzt(req['rate'])}) — {h(actor_name)}"
+    await safe_edit_text(
+        c.message,
+        f"{decision_txt}\n👤 {h(req['emp'])} | {h(req['role'])} ({h(req['date'])})\n📋 Добавлено в личный баланс.",
         parse_mode="HTML",
     )
     await broadcast_decision_to_admins(
         msg_refs, decision_txt, c.from_user.id, actor_name,
-        f"{req['role']} — {req['emp']} ({req['date']})",
+        f"{h(req['role'])} — {h(req['emp'])} ({h(req['date'])})",
     )
     try:
       await bot.send_message(
           req["uid"],
-          f"✅ <b>Запрос «{req['role']}» ({fmt_kzt(req['rate'])}) за {req['date']} одобрен ({actor_name}) и добавлен в ваш личный баланс!</b>",
+          f"✅ <b>Запрос «{h(req['role'])}» ({fmt_kzt(req['rate'])}) за {h(req['date'])} одобрен ({h(actor_name)}) и добавлен в ваш личный баланс!</b>",
           parse_mode="HTML",
       )
     except Exception:
       pass
 
   else:
-    decision_txt = f"❌ Отклонено ({actor_name})"
-    await c.message.edit_text(
-        f"{decision_txt}\n👤 {req['emp']} | {req['role']} ({req['date']})",
+    decision_txt = f"❌ Отклонено ({h(actor_name)})"
+    await safe_edit_text(
+        c.message,
+        f"{decision_txt}\n👤 {h(req['emp'])} | {h(req['role'])} ({h(req['date'])})",
         parse_mode="HTML",
     )
     await broadcast_decision_to_admins(
         msg_refs, decision_txt, c.from_user.id, actor_name,
-        f"{req['role']} — {req['emp']} ({req['date']})",
+        f"{h(req['role'])} — {h(req['emp'])} ({h(req['date'])})",
     )
     try:
       await bot.send_message(
           req["uid"],
-          f"❌ <b>Запрос «{req['role']}» за {req['date']} отклонен ({actor_name}).</b>",
+          f"❌ <b>Запрос «{h(req['role'])}» за {h(req['date'])} отклонен ({h(actor_name)}).</b>",
           parse_mode="HTML",
       )
     except Exception:
@@ -2495,23 +2879,23 @@ async def process_duty_edit_rate(m: types.Message, state: FSMContext):
       "К возмещению", None, None, req["uid"],
   )
 
-  decision_txt = f"✅ Одобрено с новой ставкой {fmt_kzt(new_rate)} ({actor_name})"
+  decision_txt = f"✅ Одобрено с новой ставкой {fmt_kzt(new_rate)} ({h(actor_name)})"
   await broadcast_decision_to_admins(
       req.get("msg_refs", []), decision_txt, m.from_user.id, actor_name,
-      f"{req['role']} — {req['emp']} ({req['date']})",
+      f"{h(req['role'])} — {h(req['emp'])} ({h(req['date'])})",
   )
 
   await m.answer(
       f"✅ <b>Одобрено с суммой: {fmt_kzt(new_rate)}!</b>\n━━━━━━━━━━━━━━\n"
-      f"👤 Сотрудник: <b>{req['emp']}</b>\n"
-      f"🎛 Роль: <b>{req['role']}</b>\n"
-      f"💾 <i>Ставка сохранена для {req['emp']} на будущие добавления.</i>",
+      f"👤 Сотрудник: <b>{h(req['emp'])}</b>\n"
+      f"🎛 Роль: <b>{h(req['role'])}</b>\n"
+      f"💾 <i>Ставка сохранена для {h(req['emp'])} на будущие добавления.</i>",
       parse_mode="HTML",
   )
   try:
     await bot.send_message(
         req["uid"],
-        f"✅ <b>Запрос «{req['role']}» ({fmt_kzt(new_rate)}) за {req['date']} одобрен ({actor_name}) и добавлен в ваш личный баланс!</b>",
+        f"✅ <b>Запрос «{h(req['role'])}» ({fmt_kzt(new_rate)}) за {h(req['date'])} одобрен ({h(actor_name)}) и добавлен в ваш личный баланс!</b>",
         parse_mode="HTML",
     )
   except Exception:
@@ -2537,6 +2921,9 @@ async def msg_meal_request(m: types.Message):
 async def process_meal_comment(m: types.Message, state: FSMContext):
   data = await state.get_data()
   await state.clear()
+  if not data or "date" not in data:
+    return await m.answer("⚠️ Сессия устарела. Нажмите «🍔 Запросить обед» заново.", reply_markup=main_kb(m.from_user.id))
+
   uid = m.from_user.id
   emp = await get_emp(m.from_user)
 
@@ -2556,14 +2943,14 @@ async def process_meal_comment(m: types.Message, state: FSMContext):
       sent = await bot.send_message(
           aid,
           f"🍔 <b>Запрос на обеденные ({fmt_kzt(MEAL_AMOUNT)})</b>\n━━━━━━━━━━━━━━\n"
-          f"👤 Сотрудник: <b>{emp}</b>\n📅 Дата: <b>{data['date']}</b>\n"
-          f"📝 Примечание: <i>{m.text.strip()}</i>\n\nОдобрить (добавится в личный баланс сотрудника)?",
+          f"👤 Сотрудник: <b>{h(emp)}</b>\n📅 Дата: <b>{h(data['date'])}</b>\n"
+          f"📝 Примечание: <i>{h(m.text.strip())}</i>\n\nОдобрить (добавится в личный баланс сотрудника)?",
           reply_markup=kb, parse_mode="HTML",
       )
       msg_refs.append((aid, sent.message_id))
     except Exception:
       pass
-  await m.answer(f"⏳ <b>Запрос отправлен Администратору!</b>\n📅 Дата: {data['date']}", parse_mode="HTML")
+  await m.answer(f"⏳ <b>Запрос отправлен Администратору!</b>\n📅 Дата: {h(data['date'])}", parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith(("ml_ok|", "ml_no|")))
@@ -2574,7 +2961,7 @@ async def cb_meal_decision(c: types.CallbackQuery):
   act, mid = c.data.split("|")
   req = pending_meal_requests.pop(mid, None)
   if not req:
-    return await c.message.edit_text("Запрос на обед уже обработан.")
+    return await safe_edit_text(c.message, "Запрос на обед уже обработан.")
 
   approver = c.from_user.full_name or "Администратор"
   if act == "ml_ok":
@@ -2584,32 +2971,33 @@ async def cb_meal_decision(c: types.CallbackQuery):
         f"{req['comment']} (Одобрил: {approver})", "К возмещению",
         chat_id=req["uid"],
     )
-    decision_txt = f"✅ Одобрено ({approver})"
-    await c.message.edit_text(
-        f"✅ Обед для <b>{req['emp']}</b> ({fmt_kzt(MEAL_AMOUNT)}) одобрен ({approver}) и добавлен в личный баланс!",
+    decision_txt = f"✅ Одобрено ({h(approver)})"
+    await safe_edit_text(
+        c.message,
+        f"✅ Обед для <b>{h(req['emp'])}</b> ({fmt_kzt(MEAL_AMOUNT)}) одобрен ({h(approver)}) и добавлен в личный баланс!",
         parse_mode="HTML",
     )
     await broadcast_decision_to_admins(
         req.get("msg_refs", []), decision_txt, c.from_user.id, approver,
-        f"Обеденные — {req['emp']} ({req['date']})",
+        f"Обеденные — {h(req['emp'])} ({h(req['date'])})",
     )
     try:
       await bot.send_message(
           req["uid"],
-          f"✅ <b>Ваш запрос на обеденные ({fmt_kzt(MEAL_AMOUNT)}) за {req['date']} одобрен и добавлен в баланс!</b>",
+          f"✅ <b>Ваш запрос на обеденные ({fmt_kzt(MEAL_AMOUNT)}) за {h(req['date'])} одобрен и добавлен в баланс!</b>",
           parse_mode="HTML",
       )
     except Exception:
       pass
   else:
-    decision_txt = f"❌ Отклонено ({approver})"
-    await c.message.edit_text(f"❌ Запрос обеда для <b>{req['emp']}</b> отклонен ({approver}).", parse_mode="HTML")
+    decision_txt = f"❌ Отклонено ({h(approver)})"
+    await safe_edit_text(c.message, f"❌ Запрос обеда для <b>{h(req['emp'])}</b> отклонен ({h(approver)}).", parse_mode="HTML")
     await broadcast_decision_to_admins(
         req.get("msg_refs", []), decision_txt, c.from_user.id, approver,
-        f"Обеденные — {req['emp']} ({req['date']})",
+        f"Обеденные — {h(req['emp'])} ({h(req['date'])})",
     )
     try:
-      await bot.send_message(req["uid"], f"❌ Запрос на обеденные за {req['date']} отклонен.", parse_mode="HTML")
+      await bot.send_message(req["uid"], f"❌ Запрос на обеденные за {h(req['date'])} отклонен.", parse_mode="HTML")
     except Exception:
       pass
 
@@ -2645,7 +3033,6 @@ async def scan_single_media_items(
     emp: str,
     is_doc: bool = False,
 ) -> tuple[list[dict], list[str]]:
-  errors = []
   mime_type = "image/jpeg"
   ext = "jpg"
 
@@ -2694,11 +3081,12 @@ async def scan_single_media_items(
 
   data = await ask_gemini(
       [media_part, prompt],
-      raw_bytes=(raw_bytes if mime_type.startswith("image/") else None),
+      raw_bytes=raw_bytes,
       prompt_str=prompt,
+      mime_type=mime_type,
   )
   if not data:
-    err_detail = f" ({last_gemini_error})" if last_gemini_error else ""
+    err_detail = f" ({h(last_gemini_error)})" if last_gemini_error else ""
     return [], [f"⚠️ Не удалось распознать чек/документ{err_detail}."]
 
   raw_items = data.get("items")
@@ -2745,22 +3133,20 @@ async def scan_single_media_items(
       final_category = "Такси" if is_taxi else "Прочие расходы"
 
     if is_taxi and not receipt_time:
-      errors.append(
-          f"⚠️ <b>Такси ({merch}): не указано время поездки!</b>\n"
+      return [], [
+          f"⚠️ <b>Такси ({h(merch)}): не указано время поездки!</b>\n"
           f"Откройте в приложении <i>История поездок ➔ Детали поездки</i> и отправьте скриншот, где видно время."
-      )
-      continue
+      ]
 
     item_hash = file_hash if len(raw_items) == 1 else f"{file_hash}_{idx + 1}"
     dup_check = await asyncio.to_thread(
         check_duplicate_receipt_sync, item_hash, amt, merch, fiscal_id, receipt_date, receipt_time
     )
     if dup_check.get("is_duplicate") and dup_check.get("is_credited"):
-      errors.append(
-          f"❌ <b>Дубликат ({merch}):</b> уже зачислен ранее "
-          f"(<code>{dup_check.get('tx_id')}</code> от {dup_check.get('date')}, статус: {dup_check.get('status')})."
-      )
-      continue
+      return [], [
+          f"❌ <b>Дубликат ({h(merch)}):</b> уже зачислен ранее "
+          f"(<code>{h(dup_check.get('tx_id'))}</code> от {h(dup_check.get('date'))}, статус: {h(dup_check.get('status'))})."
+      ]
 
     if drive_url is None:
       fname = f"check_{uid}_{now_astana().strftime('%d%m_%H%M%S')}_{random.randint(10,99)}.{ext}"
@@ -2783,7 +3169,7 @@ async def scan_single_media_items(
         "is_night": night_taxi,
     })
 
-  return valid_items, errors
+  return valid_items, []
 
 
 async def finalize_media_batch(messages: list[types.Message]):
@@ -2811,7 +3197,7 @@ async def finalize_media_batch(messages: list[types.Message]):
 
   if not all_valid:
     err_body = "\n\n".join(all_errors) if all_errors else "⚠️ Не удалось распознать позиции на фото/в документе."
-    return await wait.edit_text(err_body, parse_mode="HTML")
+    return await safe_edit_text(wait, err_body, parse_mode="HTML")
 
   batch_id = f"B{random.randint(10000, 99999)}"
   pending_receipt_batches[batch_id] = {
@@ -2825,11 +3211,14 @@ async def finalize_media_batch(messages: list[types.Message]):
   lines = []
   for i, it in enumerate(all_valid, start=1):
     dt_str = f"{it['receipt_date']} {it['receipt_time']}".strip()
-    dt_tag = f" [{dt_str}]" if dt_str else ""
+    dt_tag = f" [{h(dt_str)}]" if dt_str else ""
     taxi_tag = ""
     if it["category"] == "Такси" and not is_admin(uid):
       taxi_tag = " 🌙" if it["is_night"] else " ☀️(согл.)"
-    lines.append(f"{i}. <b>{fmt_kzt(it['amount'])}</b> — {it['category']} ({it['merchant']}: {it['desc']}){dt_tag}{taxi_tag}")
+    lines.append(
+        f"{i}. <b>{fmt_kzt(it['amount'])}</b> — {h(it['category'])} "
+        f"({h(it['merchant'])}: {h(it['desc'])}){dt_tag}{taxi_tag}"
+    )
 
   err_footer = ("\n\n⚠️ <b>Пропущено:</b>\n" + "\n".join(all_errors)) if all_errors else ""
   target_hint = (
@@ -2838,7 +3227,8 @@ async def finalize_media_batch(messages: list[types.Message]):
       else ("💼 <i>Режим: спишется с Кассы управляющего</i>" if is_admin(uid) else "")
   )
 
-  await wait.edit_text(
+  await safe_edit_text(
+      wait,
       f"🧾 <b>Распознано позиций: {len(all_valid)} на сумму {fmt_kzt(total_amt)}</b>\n"
       f"{target_hint}\n━━━━━━━━━━━━━━\n"
       + "\n".join(lines)
@@ -2853,7 +3243,12 @@ async def flush_media_group(mg_id: str):
   await asyncio.sleep(1.5)
   msgs = media_group_buffers.pop(mg_id, [])
   media_group_tasks.pop(mg_id, None)
-  if msgs:
+  fast_date = fast_expense_mg_dates.pop(mg_id, None)
+  if not msgs:
+    return
+  if fast_date:
+    await process_fast_expense_batch(msgs, fast_date)
+  else:
     await finalize_media_batch(msgs)
 
 
@@ -2861,6 +3256,16 @@ async def flush_media_group(mg_id: str):
 async def handle_receipt_photo(m: types.Message, state: FSMContext):
   cur_state = await state.get_state()
   if cur_state == Form.fast_expense:
+    d = await state.get_data()
+    exp_date = d.get("date", now_astana().strftime("%d.%m.%Y"))
+    if m.media_group_id:
+      mg_id = str(m.media_group_id)
+      fast_expense_mg_dates[mg_id] = exp_date
+      media_group_buffers.setdefault(mg_id, []).append(m)
+      if mg_id not in media_group_tasks:
+        await state.clear()
+        media_group_tasks[mg_id] = asyncio.create_task(flush_media_group(mg_id))
+      return
     return await process_fast_expense_photo(m, state)
 
   await state.clear()
@@ -2884,6 +3289,16 @@ async def handle_receipt_document(m: types.Message, state: FSMContext):
 
   cur_state = await state.get_state()
   if cur_state == Form.fast_expense:
+    d = await state.get_data()
+    exp_date = d.get("date", now_astana().strftime("%d.%m.%Y"))
+    if m.media_group_id:
+      mg_id = str(m.media_group_id)
+      fast_expense_mg_dates[mg_id] = exp_date
+      media_group_buffers.setdefault(mg_id, []).append(m)
+      if mg_id not in media_group_tasks:
+        await state.clear()
+        media_group_tasks[mg_id] = asyncio.create_task(flush_media_group(mg_id))
+      return
     return await process_fast_expense_doc(m, state)
 
   await state.clear()
@@ -2898,16 +3313,18 @@ async def handle_receipt_document(m: types.Message, state: FSMContext):
   await finalize_media_batch([m])
 
 
-async def send_admin_media_card(chat_id: int, rec: dict, caption: str, reply_markup: IMarkup):
+async def send_admin_media_card(chat_id: int, rec: dict, caption: str, reply_markup: IMarkup) -> tuple[int, int] | None:
   try:
     if rec.get("file_id") and rec.get("is_doc"):
-      await bot.send_document(chat_id, document=rec["file_id"], caption=caption, reply_markup=reply_markup, parse_mode="HTML")
+      sent = await bot.send_document(chat_id, document=rec["file_id"], caption=caption, reply_markup=reply_markup, parse_mode="HTML")
     elif rec.get("file_id"):
-      await bot.send_photo(chat_id, photo=rec["file_id"], caption=caption, reply_markup=reply_markup, parse_mode="HTML")
+      sent = await bot.send_photo(chat_id, photo=rec["file_id"], caption=caption, reply_markup=reply_markup, parse_mode="HTML")
     else:
-      await bot.send_message(chat_id, caption, reply_markup=reply_markup, parse_mode="HTML")
+      sent = await bot.send_message(chat_id, caption, reply_markup=reply_markup, parse_mode="HTML")
+    return (chat_id, sent.message_id)
   except Exception as e:
     print(f"Send admin media card error: {e}")
+    return None
 
 
 @dp.callback_query(F.data.startswith("pdate|"))
@@ -2920,20 +3337,25 @@ async def cb_universal_date_picked(c: types.CallbackQuery, state: FSMContext):
     await state.update_data(date=label)
     await state.set_state(Form.meal_comment)
     kb = IMarkup(inline_keyboard=[[IBtn(text="❌ Отмена", callback_data="cancel_fsm_action")]])
-    await c.message.edit_text(
-        f"📅 Дата: <b>{label}</b>\n\n📝 <b>Напишите комментарий к запросу:</b>",
+    await safe_edit_text(
+        c.message,
+        f"📅 Дата: <b>{h(label)}</b>\n\n📝 <b>Напишите комментарий к запросу:</b>",
         reply_markup=kb, parse_mode="HTML",
     )
 
   elif act == "duty":
+    d = await state.get_data()
+    if not d or "duty_role" not in d:
+      await state.clear()
+      return await safe_edit_text(c.message, "⚠️ Сессия устарела. Нажмите «🎛 Дежурство» заново.")
     await state.update_data(date=label)
     await state.set_state(Form.duty_comment)
-    d = await state.get_data()
     rate_val = float(d.get("duty_rate", 0) or 0)
     rate_hint = f" (ваша ставка: <b>{fmt_kzt(rate_val)}</b>)" if rate_val > 0 else ""
     kb = IMarkup(inline_keyboard=[[IBtn(text="❌ Отмена", callback_data="cancel_fsm_action")]])
-    await c.message.edit_text(
-        f"🎛 <b>{d.get('duty_role')}</b>{rate_hint} | Дата: <b>{label}</b>\n\n"
+    await safe_edit_text(
+        c.message,
+        f"🎛 <b>{h(d.get('duty_role'))}</b>{rate_hint} | Дата: <b>{h(label)}</b>\n\n"
         f"📝 <b>Напишите название площадки / мероприятия:</b>",
         reply_markup=kb, parse_mode="HTML",
     )
@@ -2942,8 +3364,9 @@ async def cb_universal_date_picked(c: types.CallbackQuery, state: FSMContext):
     await state.update_data(date=label)
     await state.set_state(Form.retro_time)
     kb = IMarkup(inline_keyboard=[[IBtn(text="❌ Отмена", callback_data="cancel_fsm_action")]])
-    await c.message.edit_text(
-        f"📅 Дата: <b>{label}</b>\n\n🕒 <b>Во сколько фактически началась смена?</b>\n"
+    await safe_edit_text(
+        c.message,
+        f"📅 Дата: <b>{h(label)}</b>\n\n🕒 <b>Во сколько фактически началась смена?</b>\n"
         f"<blockquote>Пример: <code>15:28</code>, <code>15 28</code> или <code>с 6</code></blockquote>",
         reply_markup=kb, parse_mode="HTML",
     )
@@ -2952,9 +3375,10 @@ async def cb_universal_date_picked(c: types.CallbackQuery, state: FSMContext):
     await state.update_data(date=label)
     await state.set_state(Form.retro_full_time)
     kb = IMarkup(inline_keyboard=[[IBtn(text="❌ Отмена", callback_data="cancel_fsm_action")]])
-    await c.message.edit_text(
-        f"📅 Дата: <b>{label}</b>\n\n🕒 <b>Введите время начала и окончания смены:</b>\n"
-        f"<blockquote>Например: <code>с 6 до 19</code> или <code>06:00 - 19:00</code></blockquote>",
+    await safe_edit_text(
+        c.message,
+        f"📅 Дата: <b>{h(label)}</b>\n\n🕒 <b>Введите время начала и окончания смены:</b>\n"
+        f"<blockquote>Например: <code>с 6 до 19</code>, <code>06:00 - 19:00</code> или ночная <code>22:00 - 04:00</code></blockquote>",
         reply_markup=kb, parse_mode="HTML",
     )
 
@@ -2962,13 +3386,12 @@ async def cb_universal_date_picked(c: types.CallbackQuery, state: FSMContext):
     batch_id = act.split("_", 1)[1]
     batch = pending_receipt_batches.pop(batch_id, None)
     if not batch:
-      return await c.message.edit_text("⚠️ Данные чеков устарели или уже обработаны.")
+      return await safe_edit_text(c.message, "⚠️ Данные чеков устарели или уже обработаны.")
 
     items = batch["items"]
     total_saved = sum(x["amount"] for x in items)
     as_personal = bool(batch.get("as_personal", True))
 
-    # 1) Если Главный Админ в режиме Управления (не в Личном меню) -> списываем сразу с «Кассы управляющего»
     if is_admin(uid) and not as_personal:
       lines = []
       for rec in items:
@@ -2980,18 +3403,22 @@ async def cb_universal_date_picked(c: types.CallbackQuery, state: FSMContext):
             add_admin_cash_entry_sync,
             label, "Расход по чеку", c_cat, 0.0, rec["amount"], desc_txt, rec.get("link"),
         )
-        lines.append(f"• <b>-{fmt_kzt(rec['amount'])}</b> — {c_cat} (<i>{rec['merchant']}</i>)")
+        lines.append(f"• <b>-{fmt_kzt(rec['amount'])}</b> — {h(c_cat)} (<i>{h(rec['merchant'])}</i>)")
 
       cash = await asyncio.to_thread(get_admin_cash_summary_sync)
-      return await c.message.edit_text(
+      bal_icon = "🟢" if cash["balance"] >= 0 else "🔴"
+      return await safe_edit_text(
+          c.message,
           f"✅ <b>Расход списан с «Кассы управляющего»!</b>\n━━━━━━━━━━━━━━\n"
-          f"📅 Дата: <b>{label}</b> | 💵 Итого: <b>-{fmt_kzt(total_saved)}</b>\n"
+          f"📅 Дата: <b>{h(label)}</b> | 💵 Итого: <b>-{fmt_kzt(total_saved)}</b>\n"
           + "\n".join(lines)
-          + f"\n\n💼 Остаток кассы управляющего: <b>{fmt_kzt(cash['balance'])}</b>",
+          + f"\n\n💼 <b>Касса управляющего:</b>\n"
+          f"• Пополнено всего: <code>+{fmt_kzt(cash['income'])}</code>\n"
+          f"• Потрачено всего: <code>-{fmt_kzt(cash['expense'])}</code>\n"
+          f"• Актуальный остаток: {bal_icon} <b>{fmt_kzt(cash['balance'])}</b>",
           parse_mode="HTML",
       )
 
-    # 2) Личное меню админа или любой сотрудник команды -> сохраняется в личный баланс («Операции» -> К возмещению)
     credited_count = 0
     approval_count = 0
 
@@ -3008,9 +3435,10 @@ async def cb_universal_date_picked(c: types.CallbackQuery, state: FSMContext):
       meta_suffix = f" [{', '.join(meta_parts)}]" if meta_parts else ""
 
       drive_html = f'\n📎 <a href="{rec["link"]}">Открыть оригинал на Диске</a>' if rec.get("link") else ""
-      dt_card_line = f"\n🕒 Время: <code>{dt_str}</code>" if dt_str else ""
+      dt_card_line = f"\n🕒 Время: <code>{h(dt_str)}</code>" if dt_str else ""
 
       tx_id = f"TX-{random.randint(10000, 99999)}"
+      refs = []
 
       if is_taxi and not is_night and not is_admin(uid):
         approval_count += 1
@@ -3026,13 +3454,16 @@ async def cb_universal_date_picked(c: types.CallbackQuery, state: FSMContext):
         ]])
         caption = (
             f"🚕 <b>Дневное такси на согласовании</b> (<code>{tx_id}</code>)\n━━━━━━━━━━━━━━\n"
-            f"👤 Сотрудник: <b>{rec['emp']}</b>\n"
+            f"👤 Сотрудник: <b>{h(rec['emp'])}</b>\n"
             f"💵 Сумма: <b>{fmt_kzt(rec['amount'])}</b>\n"
-            f"📝 Детали: <i>{rec['merchant']} — {rec['desc']}</i>\n"
-            f"📅 Дата в табель: <b>{label}</b>{dt_card_line}{drive_html}"
+            f"📝 Детали: <i>{h(rec['merchant'])} — {h(rec['desc'])}</i>\n"
+            f"📅 Дата в табель: <b>{h(label)}</b>{dt_card_line}{drive_html}"
         )
         for aid in ENV_ADMIN_IDS:
-          await send_admin_media_card(aid, rec, caption, kb)
+          ref = await send_admin_media_card(aid, rec, caption, kb)
+          if ref:
+            refs.append(ref)
+        pending_tx_refs[tx_id] = refs
       else:
         credited_count += 1
         full_comment = f"{rec['merchant']}: {rec['desc']}{meta_suffix}"
@@ -3044,40 +3475,45 @@ async def cb_universal_date_picked(c: types.CallbackQuery, state: FSMContext):
         )
         admin_caption = (
             f"🧾 <b>Новый чек добавлен в личный баланс</b> (<code>{tx_id}</code>)\n━━━━━━━━━━━━━━\n"
-            f"👤 Сотрудник: <b>{rec['emp']}</b>\n"
-            f"📂 Категория: <b>{rec['category']}</b>\n"
+            f"👤 Сотрудник: <b>{h(rec['emp'])}</b>\n"
+            f"📂 Категория: <b>{h(rec['category'])}</b>\n"
             f"💵 Сумма: <b>{fmt_kzt(rec['amount'])}</b>\n"
-            f"📝 Позиции: <i>{rec['merchant']} — {rec['desc']}</i>\n"
-            f"📅 Дата в табель: <b>{label}</b>{dt_card_line}{drive_html}"
+            f"📝 Позиции: <i>{h(rec['merchant'])} — {h(rec['desc'])}</i>\n"
+            f"📅 Дата в табель: <b>{h(label)}</b>{dt_card_line}{drive_html}"
         )
         cancel_kb = IMarkup(inline_keyboard=[[IBtn(text="❌ Отклонить / аннулировать чек", callback_data=f"tx_no|{tx_id}")]])
         for aid in ENV_ADMIN_IDS:
           if aid == uid:
             continue
-          await send_admin_media_card(aid, rec, admin_caption, cancel_kb)
+          ref = await send_admin_media_card(aid, rec, admin_caption, cancel_kb)
+          if ref:
+            refs.append(ref)
+        if refs:
+          pending_tx_refs[tx_id] = refs
 
     summary_lines = [
         f"✅ <b>Обработано позиций: {len(items)} на общую сумму {fmt_kzt(total_saved)}</b>",
-        f"📅 Дата: <b>{label}</b> | 👤 {batch['emp']}",
+        f"📅 Дата: <b>{h(label)}</b> | 👤 {h(batch['emp'])}",
     ]
     if credited_count:
       summary_lines.append(f"• Добавлено в ваш личный баланс к выплате: <b>{credited_count}</b>")
     if approval_count:
       summary_lines.append(f"• Отправлено на согласование (дневное такси): <b>{approval_count}</b>")
 
-    await c.message.edit_text("\n".join(summary_lines), parse_mode="HTML")
+    await safe_edit_text(c.message, "\n".join(summary_lines), parse_mode="HTML")
 
   elif act == "fastexp":
     if not is_admin(uid):
-      return await c.message.edit_text("⛔️ Доступ к финансам только у Главного Администратора (ADMIN_IDS).")
+      return await safe_edit_text(c.message, "⛔️ Доступ к финансам только у Главного Администратора (ADMIN_IDS).")
     await state.update_data(date=label)
     await state.set_state(Form.fast_expense)
     kb = IMarkup(inline_keyboard=[[IBtn(text="❌ Отмена", callback_data="cancel_fsm_action")]])
-    await c.message.edit_text(
-        f"📅 Дата расхода кассы: <b>{label}</b>\n\n"
-        f"📸 <b>Отправьте ФОТО или PDF чека</b> (можно с несколькими позициями)\n"
-        f"✍️ ИЛИ напишите расход(ы) <b>текстом</b> (можно списком с новой строки):\n"
-        f"<blockquote>Пример:\n<code>25000 микрофоны\n6000 батарейки</code></blockquote>",
+    await safe_edit_text(
+        c.message,
+        f"📅 Дата расхода кассы: <b>{h(label)}</b>\n\n"
+        f"✍️ Напишите трату(ы) <b>просто текстом</b> (можно списком с новой строки)\n"
+        f"📸 ИЛИ отправьте <b>ФОТО / PDF чека</b>:\n"
+        f"<blockquote>Пример:\n<code>25000 субаренда микрофонов\n6000 батарейки</code></blockquote>",
         reply_markup=kb, parse_mode="HTML",
     )
 
@@ -3086,29 +3522,67 @@ async def cb_universal_date_picked(c: types.CallbackQuery, state: FSMContext):
 async def cb_taxi_decision(c: types.CallbackQuery):
   if not is_admin(c.from_user.id):
     return await c.answer("Доступ к финансам только у Главного Администратора (ADMIN_IDS)!", show_alert=True)
-  await c.answer()
   act, tx_id = c.data.split("|")
   new_st = "К возмещению" if act == "tx_ok" else "Отклонено"
 
   def upd():
-    ws = spreadsheet.worksheet("Операции")
-    for idx, r in enumerate(ws.get_all_values()[1:], start=2):
-      if r and r[0].strip() == tx_id:
-        ws.update_cell(idx, 9, new_st)
-        return True
-    return False
+    with sheets_lock:
+      ws = spreadsheet.worksheet("Операции")
+      for idx, r in enumerate(ws.get_all_values()[1:], start=2):
+        if r and r[0].strip() == tx_id:
+          cur_st = r[8].strip().lower()
+          if act == "tx_ok" and cur_st != "на согласовании":
+            return {"already": True, "status": r[8].strip()}
+          if act == "tx_no" and cur_st in ("отклонено", "выплачено"):
+            return {"already": True, "status": r[8].strip()}
+          ws.update_cell(idx, 9, new_st)
+          return {
+              "already": False,
+              "emp": r[3].strip(),
+              "amount": parse_kzt(r[7]),
+              "date": r[1].strip(),
+              "cid": str(r[10]).strip() if len(r) > 10 else "",
+          }
+      return None
 
-  await asyncio.to_thread(upd)
+  op_info = await asyncio.to_thread(upd)
+  if not op_info:
+    return await c.answer("Операция не найдена в таблице.", show_alert=True)
+  if op_info.get("already"):
+    await c.answer(f"Уже обработано (статус: {op_info['status']})", show_alert=True)
+    await safe_edit_reply_markup(c.message, reply_markup=None)
+    return
+
+  await c.answer()
   icon = "✅ Одобрено (добавлено в баланс)" if act == "tx_ok" else "❌ Отклонено"
   approver = c.from_user.full_name or "Администратор"
 
   base_text = c.message.caption or c.message.text or f"Операция {tx_id}"
-  updated_text = f"{base_text}\n\n━━━━━━━━━━━━━━\n{icon} ({approver}) — статус: <b>{new_st}</b>"
+  updated_text = f"{h(base_text)}\n\n━━━━━━━━━━━━━━\n{icon} ({h(approver)}) — статус: <b>{new_st}</b>"
 
   if c.message.photo or c.message.document:
-    await c.message.edit_caption(caption=updated_text, parse_mode="HTML")
+    await c.message.edit_caption(caption=updated_text, reply_markup=None, parse_mode="HTML")
   else:
-    await c.message.edit_text(text=updated_text, parse_mode="HTML")
+    await safe_edit_text(c.message, text=updated_text, reply_markup=None, parse_mode="HTML")
+
+  emp_name = op_info["emp"]
+  amt_str = fmt_kzt(op_info["amount"])
+  refs = pending_tx_refs.pop(tx_id, [])
+  await broadcast_decision_to_admins(
+      refs, icon, c.from_user.id, approver,
+      f"Чек / Такси {h(tx_id)} — {h(emp_name)} ({amt_str})",
+  )
+  emp_cid = op_info["cid"] if op_info["cid"].isdigit() else await asyncio.to_thread(get_chat_id_by_emp_sync, emp_name)
+  if str(emp_cid).isdigit():
+    user_msg = (
+        f"✅ <b>Ваша поездка/чек ({amt_str}) от {h(op_info['date'])} одобрена ({h(approver)}) и добавлена в ваш баланс!</b>"
+        if act == "tx_ok"
+        else f"❌ <b>Ваша поездка/чек ({amt_str}) от {h(op_info['date'])} отклонена ({h(approver)}).</b>"
+    )
+    try:
+      await bot.send_message(int(emp_cid), user_msg, parse_mode="HTML")
+    except Exception:
+      pass
 
 
 # =====================================================================
@@ -3130,18 +3604,18 @@ async def render_control_panel(target, uid: int, send_reply_kb: bool = False):
 
     header = (
         f"⚙️ <b>Управление (Главный Администратор)</b>\n━━━━━━━━━━━━━━\n"
-        f"📅 Период: <b>{cur_period}</b>\n\n"
+        f"📅 Период: <b>{h(cur_period)}</b>\n\n"
         f"💼 <b>Касса управляющего:</b>\n"
         f"• Текущий остаток: {bal_icon} <b>{fmt_kzt(c_bal)}</b>\n"
         f"• Пополнено: <code>+{fmt_kzt(cash['income'])}</code> | Потрачено: <code>-{fmt_kzt(cash['expense'])}</code>\n\n"
         f"👥 <b>Баланс команды:</b>\n"
         f"• Собрано к оплате команде: <b>{fmt_kzt(tot_debt)}</b>\n"
         f"• Активных смен сейчас: <b>{len(active_shifts)}</b>\n\n"
-        f"<i>Отправьте фото/PDF чека прямо сейчас — он спишется с Кассы управляющего. "
+        f"<i>Отправьте фото/PDF чека или напишите расход текстом (например: <code>25000 микрофоны</code>) — он спишется с Кассы управляющего. "
         f"Для личных трат и пультовых нажмите «👤 Личное меню».</i>"
     )
     btns = [
-        [IBtn(text="⚡ Быстрый расход (Сегодня)", callback_data="adm_quick_today")],
+        [IBtn(text="⚡ Внести трату текстом / чеком (Сегодня)", callback_data="adm_quick_today")],
         [
             IBtn(text="➕ Пополнить кассу", callback_data="adm_topup"),
             IBtn(text="📅 Расход за дату", callback_data="adm_fast"),
@@ -3156,7 +3630,7 @@ async def render_control_panel(target, uid: int, send_reply_kb: bool = False):
   else:
     header = (
         f"⚙️ <b>Управление (Контроль смен команды)</b>\n━━━━━━━━━━━━━━\n"
-        f"📅 Текущий период: <b>{cur_period}</b>\n"
+        f"📅 Текущий период: <b>{h(cur_period)}</b>\n"
         f"🟢 Активных смен сейчас: <b>{len(active_shifts)}</b>"
     )
     btns = [
@@ -3169,14 +3643,14 @@ async def render_control_panel(target, uid: int, send_reply_kb: bool = False):
       await target.answer("🎛 <b>Режим управления активен</b>", reply_markup=main_kb(uid), parse_mode="HTML")
     await target.answer(header, reply_markup=kb, parse_mode="HTML")
   else:
-    await target.message.edit_text(header, reply_markup=kb, parse_mode="HTML")
+    await safe_edit_text(target.message, header, reply_markup=kb, parse_mode="HTML")
 
 
 @dp.message(F.text == "⚙️ Управление")
 @dp.message(Command("admin"))
 async def cmd_panel(m: types.Message):
   if not is_staff_lead(m.from_user.id):
-    return await m.answer("⛔️ Нет прав доступа. Введите пароль управления <code>/disa2026</code>.", parse_mode="HTML")
+    return await m.answer("⛔️ Нет прав доступа. Войдите командой <code>/login пароль</code>.", parse_mode="HTML")
   staff_personal_expanded.discard(m.from_user.id)
   await render_control_panel(m, m.from_user.id, send_reply_kb=True)
 
@@ -3219,7 +3693,8 @@ async def cb_adm_report_menu(c: types.CallbackQuery):
       [IBtn(text="📨 Разослать отчёт команде (прошлый)", callback_data="rep_send|prev")],
       [IBtn(text="⬅️ Назад в управление", callback_data="adm_back")],
   ])
-  await c.message.edit_text(
+  await safe_edit_text(
+      c.message,
       "📊 <b>Формирование отчётов по расчётным периодам</b>\n"
       "<i>Автоматическая рассылка работает 14-го/перед концом месяца в 18:00 (напоминание) "
       "и 1-го/16-го числа в 10:00 (итоговый отчёт).</i>",
@@ -3239,9 +3714,9 @@ async def cb_rep_view(c: types.CallbackQuery):
   report_txt, payable_list = await asyncio.to_thread(build_admin_period_report_sync, target_p)
   kb = []
   for emp, bal in payable_list[:12]:
-    kb.append([IBtn(text=f"💸 Оплатить: {emp} ({fmt_kzt(bal)})", callback_data=f"pay|{emp[:20]}")])
+    kb.append([IBtn(text=f"💸 Оплатить: {emp} ({fmt_kzt(bal)})", callback_data=f"pay|{emp_hash(emp)}")])
   kb.append([IBtn(text="⬅️ Назад к отчётам", callback_data="adm_report_menu")])
-  await c.message.edit_text(report_txt, reply_markup=IMarkup(inline_keyboard=kb), parse_mode="HTML")
+  await safe_edit_text(c.message, report_txt, reply_markup=IMarkup(inline_keyboard=kb), parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("rep_send|"))
@@ -3253,7 +3728,7 @@ async def cb_rep_send(c: types.CallbackQuery):
   now = now_astana()
   target_p = get_pay_period(now) if which == "cur" else get_previous_pay_period(now)
   await send_period_reports_to_all(target_p, is_final=True)
-  await c.message.answer(f"✅ Персональные отчёты за период <b>{target_p}</b> отправлены всем сотрудникам!", parse_mode="HTML")
+  await c.message.answer(f"✅ Персональные отчёты за период <b>{h(target_p)}</b> отправлены всем сотрудникам!", parse_mode="HTML")
 
 
 @dp.message(F.text == "⚡ Быстрый расход")
@@ -3268,10 +3743,10 @@ async def msg_quick_expense_direct(m: types.Message, state: FSMContext):
       [IBtn(text="⬅️ В управление", callback_data="adm_back")],
   ])
   await m.answer(
-      f"⚡ <b>Быстрый расход кассы управляющего (Сегодня, {today_str})</b>\n━━━━━━━━━━━━━━\n"
-      f"📸 <b>Отправьте ФОТО или PDF чека</b> (можно с несколькими позициями)\n"
-      f"✍️ ИЛИ напишите расход(ы) <b>текстом</b> (можно списком с новой строки):\n"
-      f"<blockquote>Пример:\n<code>25000 микрофоны\n6000 батарейки</code></blockquote>",
+      f"⚡ <b>Внести трату вручную (Касса управляющего, {today_str})</b>\n━━━━━━━━━━━━━━\n"
+      f"✍️ Напишите расход(ы) <b>просто текстом</b> (можно списком с новой строки)\n"
+      f"📸 ИЛИ отправьте <b>ФОТО / PDF чека</b>:\n"
+      f"<blockquote>Пример:\n<code>25000 субаренда микрофонов\n6000 батарейки</code></blockquote>",
       reply_markup=kb, parse_mode="HTML",
   )
 
@@ -3301,7 +3776,7 @@ async def msg_paylist_direct(m: types.Message):
 async def msg_shifts_direct(m: types.Message):
   if not is_staff_lead(m.from_user.id):
     return await m.answer("⛔️ Нет доступа.")
-  await send_shifts_message(m)
+  await send_shifts_message(m, viewer_uid=m.from_user.id)
 
 
 @dp.callback_query(F.data == "adm_quick_today")
@@ -3316,11 +3791,12 @@ async def cb_adm_quick_today(c: types.CallbackQuery, state: FSMContext):
       [IBtn(text="📅 Выбрать другую дату", callback_data="adm_fast")],
       [IBtn(text="⬅️ Назад в управление", callback_data="adm_back")],
   ])
-  await c.message.edit_text(
-      f"⚡ <b>Быстрый расход кассы управляющего (Сегодня, {today_str})</b>\n━━━━━━━━━━━━━━\n"
-      f"📸 <b>Отправьте ФОТО или PDF чека</b> (можно с несколькими позициями)\n"
-      f"✍️ ИЛИ напишите расход(ы) <b>текстом</b> (можно списком с новой строки):\n"
-      f"<blockquote>Пример:\n<code>25000 микрофоны\n6000 батарейки</code></blockquote>",
+  await safe_edit_text(
+      c.message,
+      f"⚡ <b>Внести трату вручную (Касса управляющего, {today_str})</b>\n━━━━━━━━━━━━━━\n"
+      f"✍️ Напишите расход(ы) <b>просто текстом</b> (можно списком с новой строки)\n"
+      f"📸 ИЛИ отправьте <b>ФОТО / PDF чека</b>:\n"
+      f"<blockquote>Пример:\n<code>25000 субаренда микрофонов\n6000 батарейки</code></blockquote>",
       reply_markup=kb, parse_mode="HTML",
   )
 
@@ -3338,11 +3814,12 @@ async def cb_adm_fix(c: types.CallbackQuery):
     return await c.answer("Доступно только Главному Администратору (ADMIN_IDS)!", show_alert=True)
   await c.answer("Синхронизирую формулы...")
   await asyncio.to_thread(sync_roles_and_formulas)
-  await c.message.answer("✅ Формулы, ставки дежурств и расчетные периоды обновлены!")
+  await c.message.answer("✅ Формулы, роли, ставки дежурств и расчетные периоды обновлены!")
 
 
-# --- ПРОСМОТР И ЗАВЕРШЕНИЕ СМЕН ОНЛАЙН УПРАВЛЯЮЩИМ ---
-async def send_shifts_message(target):
+# --- ПРОСМОТР, ОТМЕТКА «НАКОРМИЛИ» (ТОЛЬКО ГЛАВНЫЙ АДМИН) И ЗАВЕРШЕНИЕ СМЕН ОНЛАЙН ---
+async def send_shifts_message(target, viewer_uid: int):
+  viewer_is_admin = is_admin(viewer_uid)
   if not active_shifts:
     txt = "⏱ <b>Сейчас никто не находится на смене.</b>"
     kb = [[IBtn(text="⬅️ Назад в управление", callback_data="adm_back")]]
@@ -3352,27 +3829,41 @@ async def send_shifts_message(target):
     kb = []
     for s_uid, s in list(active_shifts.items()):
       dur = now - s["start"]
-      h, mn = int(dur.total_seconds() // 3600), int((dur.total_seconds() % 3600) // 60)
+      h_int, mn = int(dur.total_seconds() // 3600), int((dur.total_seconds() % 3600) // 60)
       w = " ⚠️ <i>(ждём ответ)</i>" if s.get("waiting") else ""
       credited_cnt = int(s.get("meals_credited", 0))
       m_icon = f" 🍔×{credited_cnt}" if credited_cnt > 0 else ""
-      lines.append(f"• <b>{s['emp']}</b> ({s['date']}){m_icon}\n  📝 {s['comment']}\n  🕒 с {s['start'].strftime('%H:%M')} ({h} ч. {mn} мин.){w}")
-      kb.append([IBtn(text=f"🔴 Завершить смену: {s['emp'][:15]}", callback_data=f"adm_end_shift|{s_uid}")])
+      fed_icon = " 🍽<i>(накормлен)</i>" if s.get("fed_on_site") else ""
+      lines.append(
+          f"• <b>{h(s['emp'])}</b> ({h(s['date'])}){m_icon}{fed_icon}\n"
+          f"  📝 {h(s['comment'])}\n"
+          f"  🕒 с {s['start'].strftime('%H:%M')} ({h_int} ч. {mn} мин.){w}"
+      )
+      row_btns = [IBtn(text=f"🔴 Завершить: {s['emp'][:14]}", callback_data=f"adm_end_shift|{s_uid}")]
+      if viewer_is_admin and not s.get("fed_on_site"):
+        row_btns.append(IBtn(text="🍽 Накормили", callback_data=f"adm_fed_shift|{s_uid}"))
+      kb.append(row_btns)
 
+    if viewer_is_admin and any(not s.get("fed_on_site") for s in active_shifts.values()):
+      kb.append([IBtn(text="🍽 Накормили ВСЕХ (без обедных 2 500 ₸)", callback_data="adm_fed_all_shifts")])
     if len(active_shifts) > 1:
       kb.append([IBtn(text="🛑 Завершить ВСЕ смены сразу", callback_data="adm_end_all_shifts")])
     kb.append([IBtn(text="⬅️ Назад в управление", callback_data="adm_back")])
 
+    admin_hint = (
+        "\n<i>«🍽 Накормили» отключает начисление 2 500 ₸ за текущую смену, если команду покормили на площадке.</i>"
+        if viewer_is_admin else ""
+    )
     txt = (
         f"⏱ <b>Смены команды прямо сейчас ({len(active_shifts)}):</b>\n━━━━━━━━━━━━━━\n"
         + "\n\n".join(lines)
-        + "\n\n<i>Нажмите на кнопку, чтобы завершить смену сотрудника или закрыть все смены сразу:</i>"
+        + f"\n{admin_hint}"
     )
   markup = IMarkup(inline_keyboard=kb)
   if isinstance(target, types.Message):
     await target.answer(txt, reply_markup=markup, parse_mode="HTML")
   else:
-    await target.message.edit_text(txt, reply_markup=markup, parse_mode="HTML")
+    await safe_edit_text(target.message, txt, reply_markup=markup, parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "adm_shifts")
@@ -3380,14 +3871,70 @@ async def cb_adm_shifts(c: types.CallbackQuery):
   if not is_staff_lead(c.from_user.id):
     return await c.answer("Нет доступа!", show_alert=True)
   await c.answer()
-  await send_shifts_message(c)
+  await send_shifts_message(c, viewer_uid=c.from_user.id)
+
+
+@dp.callback_query(F.data.startswith("adm_fed_shift|"))
+async def cb_adm_fed_single_shift(c: types.CallbackQuery):
+  if not is_admin(c.from_user.id):
+    return await c.answer("Доступно только Главному Администратору (ADMIN_IDS)!", show_alert=True)
+  target_uid = int(c.data.split("|")[1])
+  admin_name = c.from_user.full_name or "Администратор"
+
+  s = active_shifts.get(target_uid)
+  if not s:
+    return await c.answer("Смена сотрудника уже закрыта!", show_alert=True)
+
+  s["fed_on_site"] = True
+  if "[накормлен]" not in s["comment"].lower():
+    s["comment"] = f"{s['comment']} [Накормлен]".strip()
+    await asyncio.to_thread(mark_shift_fed_in_sheet_sync, s["id"], s["comment"])
+
+  await c.answer(f"🍽 Отмечено: {s['emp']} накормлен(а), обеденные 2 500 ₸ не начислятся.", show_alert=True)
+  try:
+    await bot.send_message(
+        target_uid,
+        f"🍽 <b>Питание организовано на площадке ({h(admin_name)}).</b>\n"
+        f"<i>Дополнительные обеденные (2 500 ₸) за текущую смену начисляться не будут.</i>",
+        parse_mode="HTML",
+    )
+  except Exception:
+    pass
+  await send_shifts_message(c, viewer_uid=c.from_user.id)
+
+
+@dp.callback_query(F.data == "adm_fed_all_shifts")
+async def cb_adm_fed_all_shifts(c: types.CallbackQuery):
+  if not is_admin(c.from_user.id):
+    return await c.answer("Доступно только Главному Администратору (ADMIN_IDS)!", show_alert=True)
+  admin_name = c.from_user.full_name or "Администратор"
+
+  marked = 0
+  for target_uid, s in list(active_shifts.items()):
+    if not s.get("fed_on_site"):
+      s["fed_on_site"] = True
+      if "[накормлен]" not in s["comment"].lower():
+        s["comment"] = f"{s['comment']} [Накормлен]".strip()
+        await asyncio.to_thread(mark_shift_fed_in_sheet_sync, s["id"], s["comment"])
+      marked += 1
+      try:
+        await bot.send_message(
+            target_uid,
+            f"🍽 <b>Питание организовано на площадке ({h(admin_name)}).</b>\n"
+            f"<i>Дополнительные обеденные (2 500 ₸) за текущую смену начисляться не будут.</i>",
+            parse_mode="HTML",
+        )
+      except Exception:
+        pass
+
+  await c.answer(f"🍽 Отмечено для {marked} смен(ы): без обедных 2 500 ₸.", show_alert=True)
+  await send_shifts_message(c, viewer_uid=c.from_user.id)
 
 
 @dp.callback_query(F.data.startswith("adm_end_shift|"))
 async def cb_adm_end_single_shift(c: types.CallbackQuery):
   if not is_staff_lead(c.from_user.id):
     return await c.answer("Нет доступа!", show_alert=True)
-  await c.answer()
   target_uid = int(c.data.split("|")[1])
   manager_name = c.from_user.full_name or "Управляющий"
 
@@ -3396,28 +3943,28 @@ async def cb_adm_end_single_shift(c: types.CallbackQuery):
     return await c.answer("Смена сотрудника уже закрыта!", show_alert=True)
 
   emp_name = s["emp"]
+  await c.answer(f"Смена {emp_name} завершена!")
   txt = await finish_shift(target_uid, end_dt=now_astana(), auto=False, closed_by=manager_name)
 
   try:
     await bot.send_message(
         target_uid,
-        f"🔴 <b>Ваша смена была завершена управляющим ({manager_name})!</b>\n\n{txt}",
+        f"🔴 <b>Ваша смена была завершена управляющим ({h(manager_name)})!</b>\n\n{txt}",
         reply_markup=main_kb(target_uid),
         parse_mode="HTML",
     )
   except Exception:
     pass
 
-  await c.answer(f"Смена {emp_name} завершена!")
-  await send_shifts_message(c)
+  await send_shifts_message(c, viewer_uid=c.from_user.id)
 
 
 @dp.callback_query(F.data == "adm_end_all_shifts")
 async def cb_adm_end_all_shifts(c: types.CallbackQuery):
   if not is_staff_lead(c.from_user.id):
     return await c.answer("Нет доступа!", show_alert=True)
-  await c.answer()
   manager_name = c.from_user.full_name or "Управляющий"
+  await c.answer("Все активные смены завершены!")
 
   uids = list(active_shifts.keys())
   for target_uid in uids:
@@ -3427,15 +3974,14 @@ async def cb_adm_end_all_shifts(c: types.CallbackQuery):
       try:
         await bot.send_message(
             target_uid,
-            f"🔴 <b>Ваша смена была завершена управляющим ({manager_name})!</b>\n\n{txt}",
+            f"🔴 <b>Ваша смена была завершена управляющим ({h(manager_name)})!</b>\n\n{txt}",
             reply_markup=main_kb(target_uid),
             parse_mode="HTML",
         )
       except Exception:
         pass
 
-  await c.answer("Все активные смены завершены!")
-  await send_shifts_message(c)
+  await send_shifts_message(c, viewer_uid=c.from_user.id)
 
 
 # --- ПОПОЛНЕНИЕ БАЛАНСА КАССЫ ---
@@ -3446,7 +3992,8 @@ async def cb_adm_topup(c: types.CallbackQuery, state: FSMContext):
   await c.answer()
   await state.set_state(Form.admin_topup)
   kb = IMarkup(inline_keyboard=[[IBtn(text="❌ Отмена", callback_data="cancel_fsm_action")]])
-  await c.message.edit_text(
+  await safe_edit_text(
+      c.message,
       "➕ <b>Пополнение баланса управляющего</b>\n━━━━━━━━━━━━━━\n"
       "Напишите сумму пополнения и комментарий (по желанию):\n"
       "<blockquote>Например: <code>200000 на текущие расходы</code> или просто <code>150000</code></blockquote>",
@@ -3459,74 +4006,69 @@ async def process_admin_topup(m: types.Message, state: FSMContext):
   if not is_admin(m.from_user.id):
     return await state.clear()
 
-  nums = re.findall(r"\d+(?:[.,]\d+)?", m.text.replace(" ", ""))
-  if not nums:
+  amt, comment = extract_leading_amount_and_note(m.text, default_note="Пополнение рабочей кассы")
+  if amt <= 0:
     return await m.answer("⚠️ Укажите сумму числом (например: <code>150000 пополнение кассы</code>):", parse_mode="HTML")
 
-  amt = float(nums[0].replace(",", "."))
-  comment = re.sub(r"\d+(?:[.,]\d+)?", "", m.text, count=1).strip() or "Пополнение рабочей кассы"
   await state.clear()
-
   today_str = now_astana().strftime("%d.%m.%Y")
   await asyncio.to_thread(
       add_admin_cash_entry_sync,
       today_str, "Пополнение баланса", "Пополнение", amt, 0.0, comment, None,
   )
   cash = await asyncio.to_thread(get_admin_cash_summary_sync)
+  bal_icon = "🟢" if cash["balance"] >= 0 else "🔴"
 
   await m.answer(
       f"✅ <b>Баланс управляющего пополнен!</b>\n━━━━━━━━━━━━━━\n"
       f"➕ Сумма: <b>+{fmt_kzt(amt)}</b>\n"
-      f"📝 Примечание: <i>{comment}</i>\n"
-      f"💼 Текущий остаток кассы: <b>{fmt_kzt(cash['balance'])}</b>",
+      f"📝 Примечание: <i>{h(comment)}</i>\n\n"
+      f"💼 <b>Касса управляющего:</b>\n"
+      f"• Пополнено всего: <code>+{fmt_kzt(cash['income'])}</code>\n"
+      f"• Потрачено всего: <code>-{fmt_kzt(cash['expense'])}</code>\n"
+      f"• Актуальный остаток: {bal_icon} <b>{fmt_kzt(cash['balance'])}</b>",
       reply_markup=IMarkup(inline_keyboard=[[IBtn(text="⬅️ В управление", callback_data="adm_back")]]),
       parse_mode="HTML",
   )
 
 
-# --- РАСХОД КАССЫ УПРАВЛЯЮЩЕГО (БЫСТРЫЙ РАСХОД: ФОТО, PDF, ТЕКСТ) ---
+# --- РАСХОД КАССЫ УПРАВЛЯЮЩЕГО (БЫСТРЫЙ РАСХОД: ФОТО, PDF, ТЕКСТ, АЛЬБОМ) ---
 @dp.callback_query(F.data == "adm_fast")
 async def cb_adm_fast(c: types.CallbackQuery):
   if not is_admin(c.from_user.id):
     return await c.answer("Доступ к финансам только у Главного Администратора (ADMIN_IDS)!", show_alert=True)
   await c.answer()
-  await c.message.edit_text("📸 <b>Выберите дату расхода кассы:</b>", reply_markup=date_picker_kb("fastexp"), parse_mode="HTML")
+  await safe_edit_text(c.message, "📸 <b>Выберите дату расхода кассы:</b>", reply_markup=date_picker_kb("fastexp"), parse_mode="HTML")
 
 
-@dp.message(Form.fast_expense, F.photo)
-async def process_fast_expense_photo(m: types.Message, state: FSMContext):
-  if not is_admin(m.from_user.id):
-    return await state.clear()
-  d = await state.get_data()
-  await state.clear()
-  wait = await m.answer("🔍 <b>Сканирую чек кассы и сохраняю в папку «Чеки»...</b>", parse_mode="HTML")
+async def scan_and_record_admin_media(msg: types.Message, exp_date: str) -> tuple[float, list[str]]:
+  if msg.photo:
+    media_obj = msg.photo[-1]
+    mime = "image/jpeg"
+    ext = "jpg"
+    raw_bytes = await download_photo_bytes(media_obj)
+  elif msg.document:
+    media_obj = msg.document
+    mime = (media_obj.mime_type or "application/pdf").strip().lower()
+    ext = "pdf" if mime == "application/pdf" else ("png" if "png" in mime else "jpg")
+    raw_bytes = await download_document_bytes(media_obj)
+  else:
+    return 0.0, []
 
-  photo = m.photo[-1]
-  try:
-    img_bytes = await download_photo_bytes(photo)
-  except TelegramNetworkError:
-    return await wait.edit_text(
-        "⚠️ <b>Сервер Telegram не ответил вовремя при загрузке фото.</b>\n"
-        "Пожалуйста, повторите операцию расхода кассы.",
-        parse_mode="HTML",
-    )
+  fname = f"admin_check_{msg.from_user.id}_{now_astana().strftime('%d%m_%H%M%S')}_{random.randint(10,99)}.{ext}"
+  drive_url = await asyncio.to_thread(upload_to_drive_sync, raw_bytes, fname, mime)
+  media_part = genai_types.Part.from_bytes(data=raw_bytes, mime_type=mime)
 
-  fname = f"admin_check_{m.from_user.id}_{now_astana().strftime('%d%m_%H%M%S')}.jpg"
-  drive_url = await asyncio.to_thread(upload_to_drive_sync, img_bytes, fname, "image/jpeg")
-
-  image_part = genai_types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg")
-
-  caption = m.caption or ""
+  caption = msg.caption or ""
   prompt_addon = f' Учти комментарий: "{caption}".' if caption else ""
   prompt = (
-      "Изучи чек или скриншот доставки (или несколько чеков/позиций на фото)." + prompt_addon +
-      " Если на фото несколько отдельных чеков или несколько разных категорий расходов, верни их в списке items. "
-      "Если один чек — верни один элемент в items. Верни ТОЛЬКО JSON: "
+      "Изучи чек или документ доставки (или несколько чеков/позиций)." + prompt_addon +
+      " Если в файле несколько чеков/позиций, верни их в списке items. Верни ТОЛЬКО JSON: "
       '{"items": [{"amount": число, "category": "Такси" | "Оборудование и расходники" | "Питание" | "Прочее", '
       '"desc": "продавец/служба доставки и суть (2-6 слов)"}]}'
   )
 
-  res = await ask_gemini([image_part, prompt], raw_bytes=img_bytes, prompt_str=prompt)
+  res = await ask_gemini([media_part, prompt], raw_bytes=raw_bytes, prompt_str=prompt, mime_type=mime)
   raw_items = res.get("items") if isinstance(res, dict) else None
   if not isinstance(raw_items, list) or not raw_items:
     raw_items = [res] if (isinstance(res, dict) and res.get("amount")) else [{"amount": 0, "category": "Прочее", "desc": caption or "Чек управляющего"}]
@@ -3538,20 +4080,78 @@ async def process_fast_expense_photo(m: types.Message, state: FSMContext):
     cat = it.get("category", "Прочее")
     if cat not in ("Такси", "Оборудование и расходники", "Питание", "Прочее"):
       cat = "Прочее"
-    desc = it.get("desc", caption or "Чек управляющего")
+    desc = str(it.get("desc", caption or "Чек управляющего")).strip()
     total_amt += amt
-    lines.append(f"• <b>-{fmt_kzt(amt)}</b> — {cat} (<i>{desc}</i>)")
+    lines.append(f"• <b>-{fmt_kzt(amt)}</b> — {h(cat)} (<i>{h(desc)}</i>)")
     await asyncio.to_thread(
         add_admin_cash_entry_sync,
-        d["date"], "Расход по чеку", cat, 0.0, amt, desc, drive_url,
+        exp_date, "Расход по чеку", cat, 0.0, amt, desc, drive_url,
+    )
+  return total_amt, lines
+
+
+async def process_fast_expense_batch(messages: list[types.Message], exp_date: str):
+  first_msg = messages[0]
+  if not is_admin(first_msg.from_user.id):
+    return
+  wait = await first_msg.answer(f"🔍 <b>Сканирую {len(messages)} чек(а/ов) кассы и сохраняю на Диск...</b>", parse_mode="HTML")
+
+  grand_total = 0.0
+  all_lines = []
+  for msg in messages:
+    try:
+      tot, lines = await scan_and_record_admin_media(msg, exp_date)
+      grand_total += tot
+      all_lines.extend(lines)
+    except TelegramNetworkError:
+      all_lines.append("⚠️ Один из файлов не удалось скачать с сервера Telegram.")
+
+  cash = await asyncio.to_thread(get_admin_cash_summary_sync)
+  bal_icon = "🟢" if cash["balance"] >= 0 else "🔴"
+  await safe_edit_text(
+      wait,
+      f"✅ <b>Расход кассы по чекам записан!</b>\n━━━━━━━━━━━━━━\n"
+      f"📅 Дата: <b>{h(exp_date)}</b> | 💵 Итого списано: <b>-{fmt_kzt(grand_total)}</b>\n"
+      + "\n".join(all_lines)
+      + f"\n\n💼 <b>Касса управляющего:</b>\n"
+      f"• Пополнено всего: <code>+{fmt_kzt(cash['income'])}</code>\n"
+      f"• Потрачено всего: <code>-{fmt_kzt(cash['expense'])}</code>\n"
+      f"• Актуальный остаток: {bal_icon} <b>{fmt_kzt(cash['balance'])}</b>\n"
+      f"📁 <i>Чеки сохранены на Диске и прикреплены в лист «Касса управляющего».</i>",
+      reply_markup=IMarkup(inline_keyboard=[[IBtn(text="⬅️ В управление", callback_data="adm_back")]]),
+      parse_mode="HTML",
+  )
+
+
+@dp.message(Form.fast_expense, F.photo)
+async def process_fast_expense_photo(m: types.Message, state: FSMContext):
+  if not is_admin(m.from_user.id):
+    return await state.clear()
+  d = await state.get_data()
+  exp_date = d.get("date", now_astana().strftime("%d.%m.%Y"))
+  await state.clear()
+  wait = await m.answer("🔍 <b>Сканирую чек кассы и сохраняю в папку «Чеки»...</b>", parse_mode="HTML")
+  try:
+    total_amt, lines = await scan_and_record_admin_media(m, exp_date)
+  except TelegramNetworkError:
+    return await safe_edit_text(
+        wait,
+        "⚠️ <b>Сервер Telegram не ответил вовремя при загрузке фото.</b>\n"
+        "Пожалуйста, повторите операцию расхода кассы.",
+        parse_mode="HTML",
     )
 
   cash = await asyncio.to_thread(get_admin_cash_summary_sync)
-  await wait.edit_text(
+  bal_icon = "🟢" if cash["balance"] >= 0 else "🔴"
+  await safe_edit_text(
+      wait,
       f"✅ <b>Расход кассы по чеку записан!</b>\n━━━━━━━━━━━━━━\n"
-      f"📅 Дата: <b>{d['date']}</b> | 💵 Итого списано: <b>-{fmt_kzt(total_amt)}</b>\n"
+      f"📅 Дата: <b>{h(exp_date)}</b> | 💵 Итого списано: <b>-{fmt_kzt(total_amt)}</b>\n"
       + "\n".join(lines)
-      + f"\n\n💼 Остаток баланса кассы: <b>{fmt_kzt(cash['balance'])}</b>\n"
+      + f"\n\n💼 <b>Касса управляющего:</b>\n"
+      f"• Пополнено всего: <code>+{fmt_kzt(cash['income'])}</code>\n"
+      f"• Потрачено всего: <code>-{fmt_kzt(cash['expense'])}</code>\n"
+      f"• Актуальный остаток: {bal_icon} <b>{fmt_kzt(cash['balance'])}</b>\n"
       f"📁 <i>Чек сохранен на Диске и прикреплен в лист «Касса управляющего».</i>",
       reply_markup=IMarkup(inline_keyboard=[[IBtn(text="⬅️ В управление", callback_data="adm_back")]]),
       parse_mode="HTML",
@@ -3568,54 +4168,106 @@ async def process_fast_expense_doc(m: types.Message, state: FSMContext):
     return await m.answer("⚠️ Поддерживаются только фото или PDF-чеки.")
 
   d = await state.get_data()
+  exp_date = d.get("date", now_astana().strftime("%d.%m.%Y"))
   await state.clear()
   wait = await m.answer("🔍 <b>Сканирую файл чека кассы и сохраняю на Диск...</b>", parse_mode="HTML")
 
-  ext = "pdf" if mime == "application/pdf" else ("png" if "png" in mime else "jpg")
   try:
-    raw_bytes = await download_document_bytes(doc)
+    total_amt, lines = await scan_and_record_admin_media(m, exp_date)
   except TelegramNetworkError:
-    return await wait.edit_text("⚠️ <b>Сервер Telegram не ответил вовремя при загрузке файла.</b>", parse_mode="HTML")
+    return await safe_edit_text(wait, "⚠️ <b>Сервер Telegram не ответил вовремя при загрузке файла.</b>", parse_mode="HTML")
 
-  fname = f"admin_check_{m.from_user.id}_{now_astana().strftime('%d%m_%H%M%S')}.{ext}"
-  drive_url = await asyncio.to_thread(upload_to_drive_sync, raw_bytes, fname, mime)
-  media_part = genai_types.Part.from_bytes(data=raw_bytes, mime_type=mime)
-
-  caption = m.caption or ""
-  prompt_addon = f' Учти комментарий: "{caption}".' if caption else ""
-  prompt = (
-      "Изучи чек или документ доставки." + prompt_addon +
-      " Если в файле несколько чеков/позиций, верни их в списке items. Верни ТОЛЬКО JSON: "
-      '{"items": [{"amount": число, "category": "Такси" | "Оборудование и расходники" | "Питание" | "Прочее", '
-      '"desc": "продавец/служба доставки и суть (2-6 слов)"}]}'
+  cash = await asyncio.to_thread(get_admin_cash_summary_sync)
+  bal_icon = "🟢" if cash["balance"] >= 0 else "🔴"
+  await safe_edit_text(
+      wait,
+      f"✅ <b>Расход кассы по файлу записан!</b>\n━━━━━━━━━━━━━━\n"
+      f"📅 Дата: <b>{h(exp_date)}</b> | 💵 Итого списано: <b>-{fmt_kzt(total_amt)}</b>\n"
+      + "\n".join(lines)
+      + f"\n\n💼 <b>Касса управляющего:</b>\n"
+      f"• Пополнено всего: <code>+{fmt_kzt(cash['income'])}</code>\n"
+      f"• Потрачено всего: <code>-{fmt_kzt(cash['expense'])}</code>\n"
+      f"• Актуальный остаток: {bal_icon} <b>{fmt_kzt(cash['balance'])}</b>",
+      reply_markup=IMarkup(inline_keyboard=[[IBtn(text="⬅️ В управление", callback_data="adm_back")]]),
+      parse_mode="HTML",
   )
 
-  res = await ask_gemini([media_part, prompt], raw_bytes=(raw_bytes if mime.startswith("image/") else None), prompt_str=prompt)
+
+def classify_text_expense_fallback(raw_text: str) -> list[dict]:
+  results = []
+  for line in raw_text.splitlines():
+    line = line.strip()
+    if not line:
+      continue
+    amt, note = extract_leading_amount_and_note(line, default_note="Расход вручную")
+    if amt <= 0:
+      continue
+    low = note.lower()
+    if any(w in low for w in ("такси", "яндекс", "indrive", "доставк", "газел", "транспорт")):
+      cat = "Такси"
+    elif any(w in low for w in ("обед", "еда", "питани", "кафе", "вода", "чай", "кормил")):
+      cat = "Питание"
+    elif any(w in low for w in ("субаренд", "микрофон", "пульт", "свет", "звук", "батарей", "тейп", "кабел", "оборудован", "склад")):
+      cat = "Оборудование и расходники"
+    else:
+      cat = "Прочее"
+    results.append({"amount": amt, "category": cat, "desc": note})
+  return results
+
+
+async def record_admin_text_expenses(m: types.Message, exp_date: str, raw_text: str):
+  wait = await m.answer("⏳ Записываю расход(ы) в кассу управляющего...")
+
+  prompt = (
+      f'Разбери один или несколько расходов из текста: "{raw_text}". '
+      'Верни ТОЛЬКО JSON: {"items": [{"amount": число, '
+      '"category": "Такси" | "Оборудование и расходники" | "Питание" | "Прочее", "desc": "суть"}]}'
+  )
+  res = await ask_gemini([prompt], prompt_str=prompt)
   raw_items = res.get("items") if isinstance(res, dict) else None
   if not isinstance(raw_items, list) or not raw_items:
-    raw_items = [res] if (isinstance(res, dict) and res.get("amount")) else [{"amount": 0, "category": "Прочее", "desc": caption or "Чек управляющего"}]
+    raw_items = [res] if (isinstance(res, dict) and parse_kzt(res.get("amount", 0)) > 0) else classify_text_expense_fallback(raw_text)
 
-  total_amt = 0.0
-  lines = []
-  for it in raw_items:
+  valid_entries = []
+  for it in (raw_items or []):
     amt = parse_kzt(it.get("amount", 0))
+    if amt <= 0:
+      continue
     cat = it.get("category", "Прочее")
     if cat not in ("Такси", "Оборудование и расходники", "Питание", "Прочее"):
       cat = "Прочее"
-    desc = it.get("desc", caption or "Чек управляющего")
+    desc = str(it.get("desc", "")).strip() or raw_text
+    valid_entries.append((amt, cat, desc))
+
+  if not valid_entries:
+    return await safe_edit_text(
+        wait,
+        "⚠️ Не удалось распознать сумму расхода.\n"
+        "Укажите сумму числом и описание, например: <code>25000 субаренда микрофонов</code>",
+        parse_mode="HTML",
+    )
+
+  total_amt = 0.0
+  lines = []
+  for amt, cat, desc in valid_entries:
     total_amt += amt
-    lines.append(f"• <b>-{fmt_kzt(amt)}</b> — {cat} (<i>{desc}</i>)")
+    lines.append(f"• <b>-{fmt_kzt(amt)}</b> — {h(cat)} (<i>{h(desc)}</i>)")
     await asyncio.to_thread(
         add_admin_cash_entry_sync,
-        d["date"], "Расход по чеку", cat, 0.0, amt, desc, drive_url,
+        exp_date, "Расход без чека", cat, 0.0, amt, desc, None,
     )
 
   cash = await asyncio.to_thread(get_admin_cash_summary_sync)
-  await wait.edit_text(
-      f"✅ <b>Расход кассы по файлу записан!</b>\n━━━━━━━━━━━━━━\n"
-      f"📅 Дата: <b>{d['date']}</b> | 💵 Итого списано: <b>-{fmt_kzt(total_amt)}</b>\n"
+  bal_icon = "🟢" if cash["balance"] >= 0 else "🔴"
+  await safe_edit_text(
+      wait,
+      f"✅ <b>Расход списан с кассы управляющего!</b>\n━━━━━━━━━━━━━━\n"
+      f"📅 Дата: <b>{h(exp_date)}</b> | 💵 Итого списано: <b>-{fmt_kzt(total_amt)}</b>\n"
       + "\n".join(lines)
-      + f"\n\n💼 Остаток баланса кассы: <b>{fmt_kzt(cash['balance'])}</b>",
+      + f"\n\n💼 <b>Касса управляющего:</b>\n"
+      f"• Пополнено всего: <code>+{fmt_kzt(cash['income'])}</code>\n"
+      f"• Потрачено всего: <code>-{fmt_kzt(cash['expense'])}</code>\n"
+      f"• Актуальный остаток: {bal_icon} <b>{fmt_kzt(cash['balance'])}</b>",
       reply_markup=IMarkup(inline_keyboard=[[IBtn(text="⬅️ В управление", callback_data="adm_back")]]),
       parse_mode="HTML",
   )
@@ -3626,46 +4278,12 @@ async def process_fast_expense(m: types.Message, state: FSMContext):
   if not is_admin(m.from_user.id):
     return await state.clear()
   d = await state.get_data()
+  exp_date = d.get("date", now_astana().strftime("%d.%m.%Y"))
   await state.clear()
-  wait = await m.answer("🤖 Записываю расход(ы) в кассу управляющего...")
-
-  prompt = (
-      f'Разбери один или несколько расходов из текста: "{m.text}". '
-      'Верни ТОЛЬКО JSON: {"items": [{"amount": число, '
-      '"category": "Такси" | "Оборудование и расходники" | "Питание" | "Прочее", "desc": "суть"}]}'
-  )
-  res = await ask_gemini([prompt], prompt_str=prompt)
-  raw_items = res.get("items") if isinstance(res, dict) else None
-  if not isinstance(raw_items, list) or not raw_items:
-    raw_items = [res] if (isinstance(res, dict) and res.get("amount")) else [{"amount": parse_kzt(m.text), "category": "Прочее", "desc": m.text}]
-
-  total_amt = 0.0
-  lines = []
-  for it in raw_items:
-    amt = parse_kzt(it.get("amount", 0))
-    cat = it.get("category", "Прочее")
-    if cat not in ("Такси", "Оборудование и расходники", "Питание", "Прочее"):
-      cat = "Прочее"
-    desc = it.get("desc", m.text)
-    total_amt += amt
-    lines.append(f"• <b>-{fmt_kzt(amt)}</b> — {cat} (<i>{desc}</i>)")
-    await asyncio.to_thread(
-        add_admin_cash_entry_sync,
-        d["date"], "Расход без чека", cat, 0.0, amt, desc, None,
-    )
-
-  cash = await asyncio.to_thread(get_admin_cash_summary_sync)
-  await wait.edit_text(
-      f"✅ <b>Расход списан с кассы управляющего!</b>\n━━━━━━━━━━━━━━\n"
-      f"📅 Дата: <b>{d['date']}</b> | 💵 Итого списано: <b>-{fmt_kzt(total_amt)}</b>\n"
-      + "\n".join(lines)
-      + f"\n\n💼 Остаток баланса кассы: <b>{fmt_kzt(cash['balance'])}</b>",
-      reply_markup=IMarkup(inline_keyboard=[[IBtn(text="⬅️ В управление", callback_data="adm_back")]]),
-      parse_mode="HTML",
-  )
+  await record_admin_text_expenses(m, exp_date, m.text)
 
 
-# --- РОЛИ КОМАНДЫ ---
+# --- РОЛИ КОМАНДЫ (НАЗНАЧЕНИЕ И СНЯТИЕ УПРАВЛЯЮЩЕГО) ---
 @dp.callback_query(F.data == "adm_roles")
 async def cb_adm_roles(c: types.CallbackQuery):
   if not is_admin(c.from_user.id):
@@ -3673,304 +4291,54 @@ async def cb_adm_roles(c: types.CallbackQuery):
   await c.answer()
   rows = await asyncio.to_thread(lambda: spreadsheet.worksheet("Выплаты команде").get_all_values()[1:])
   kb = []
+  mgr_list = []
   for r in rows:
     if r and r[0].strip():
-      name, role = r[0].strip(), (r[1].strip() if len(r) > 1 else "Команда")
-      icon = "⭐️" if "управл" in role.lower() else "👤"
-      kb.append([IBtn(text=f"{icon} {name} ({role})", callback_data=f"trole|{name[:20]}")])
+      name = r[0].strip()
+      role = r[1].strip() if len(r) > 1 else "Команда"
+      is_mgr = any(w in role.lower() for w in ["управл", "менедж", "manager"])
+      if is_mgr:
+        mgr_list.append(h(name))
+        btn_txt = f"⭐️ {name} — Снять управляющего"
+      else:
+        btn_txt = f"👤 {name} — Назначить управляющим"
+      kb.append([IBtn(text=btn_txt, callback_data=f"trole|{emp_hash(name)}")])
   kb.append([IBtn(text="⬅️ Назад", callback_data="adm_back")])
-  await c.message.edit_text("👥 <b>Назначение Управляющих (контроль смен):</b>", reply_markup=IMarkup(inline_keyboard=kb), parse_mode="HTML")
+
+  cur_mgrs_txt = f"Текущие управляющие: <b>{', '.join(mgr_list)}</b>" if mgr_list else "Назначенных управляющих пока нет."
+  await safe_edit_text(
+      c.message,
+      f"👥 <b>Назначение и снятие Управляющих</b>\n━━━━━━━━━━━━━━\n"
+      f"{cur_mgrs_txt}\n"
+      f"<i>Управляющий видит смены онлайн и может одобрять/закрывать смены, без доступа к финансам и кассе.</i>\n\n"
+      f"Нажмите на сотрудника, чтобы назначить или снять роль:",
+      reply_markup=IMarkup(inline_keyboard=kb),
+      parse_mode="HTML",
+  )
 
 
 @dp.callback_query(F.data.startswith("trole|"))
 async def cb_toggle_role(c: types.CallbackQuery):
   if not is_admin(c.from_user.id):
     return await c.answer("Доступно только Главному Администратору (ADMIN_IDS)!", show_alert=True)
-  await c.answer()
-  prefix = c.data.split("|")[1]
+  target_hash = c.data.split("|")[1]
+
   def toggle():
-    ws = spreadsheet.worksheet("Выплаты команде")
-    for idx, r in enumerate(ws.get_all_values()[1:], start=2):
-      if r and r[0].strip().startswith(prefix):
-        cur = r[1].strip().lower() if len(r) > 1 else ""
-        ws.update_cell(idx, 2, "Команда" if "управл" in cur else "Управляющий")
-        break
+    with sheets_lock:
+      ws = spreadsheet.worksheet("Выплаты команде")
+      changed_emp = None
+      new_role = None
+      emp_cid = ""
+      for idx, r in enumerate(ws.get_all_values()[1:], start=2):
+        if r and r[0].strip() and emp_hash(r[0].strip()) == target_hash:
+          changed_emp = r[0].strip()
+          cur = r[1].strip().lower() if len(r) > 1 else ""
+          is_currently_mgr = any(w in cur for w in ["управл", "менедж", "manager"])
+          new_role = "Команда" if is_currently_mgr else "Управляющий"
+          ws.update_cell(idx, 2, new_role)
+          emp_cid = str(r[11]).strip() if len(r) > 11 else ""
+          if not emp_cid:
+            emp_cid = get_chat_id_by_emp_sync(changed_emp)
+          break
     sync_roles_and_formulas()
-  await asyncio.to_thread(toggle)
-  await cb_adm_roles(c)
-
-
-# --- ВЗАИМОРАСЧЕТЫ С КОМАНДОЙ (ОПЛАТА И АВАНСЫ С КАССЫ УПРАВЛЯЮЩЕГО) ---
-async def send_paylist_message(target):
-  team = await asyncio.to_thread(get_all_team_members_sync)
-  cur_period = get_pay_period(now_astana())
-
-  kb = []
-  lines = []
-
-  for emp, bal, hrs in team:
-    h_str = f" | ⏱ {hrs:.2f} ч." if hrs > 0 else ""
-    if bal > 0:
-      status_txt = f"🔴 <b>{emp}</b>: <b>{fmt_kzt(bal)}</b> (к оплате){h_str}"
-      btn_txt = f"💸 Оплатить: {emp} ({fmt_kzt(bal)})"
-    elif bal < 0:
-      status_txt = f"🟢 <b>{emp}</b>: <b>+{fmt_kzt(abs(bal))}</b> (аванс / подотчет){h_str}"
-      btn_txt = f"➕ Аванс: {emp}"
-    else:
-      status_txt = f"⚪️ <b>{emp}</b>: <b>0 ₸</b>{h_str}"
-      btn_txt = f"➕ Аванс: {emp}"
-
-    lines.append(status_txt)
-    kb.append([IBtn(text=btn_txt, callback_data=f"pay|{emp[:20]}")])
-
-  kb.append([IBtn(text="⬅️ Назад в управление", callback_data="adm_back")])
-  body = "\n".join(lines) if lines else "Сотрудники в таблице не найдены."
-  txt = (
-      f"💸 <b>Взаиморасчеты со всеми сотрудниками</b>\n"
-      f"📅 Текущий период: <b>{cur_period}</b>\n━━━━━━━━━━━━━━\n"
-      f"{body}\n\n<i>Нажмите на сотрудника, чтобы оплатить накопленный баланс или выдать аванс (спишется с кассы управляющего):</i>\n"
-      f"{PAYMENT_NOTICE_HTML}"
-  )
-  markup = IMarkup(inline_keyboard=kb)
-  if isinstance(target, types.Message):
-    await target.answer(txt, reply_markup=markup, parse_mode="HTML")
-  else:
-    await target.message.edit_text(txt, reply_markup=markup, parse_mode="HTML")
-
-
-@dp.callback_query(F.data == "adm_paylist")
-async def cb_adm_paylist(c: types.CallbackQuery):
-  if not is_admin(c.from_user.id):
-    return await c.answer("Доступ к финансам только у Главного Администратора (ADMIN_IDS)!", show_alert=True)
-  await c.answer()
-  await send_paylist_message(c)
-
-
-@dp.callback_query(F.data.startswith("pay|"))
-async def cb_pay_prep(c: types.CallbackQuery, state: FSMContext):
-  if not is_admin(c.from_user.id):
-    return await c.answer("Доступ к финансам только у Главного Администратора (ADMIN_IDS)!", show_alert=True)
-  await c.answer()
-  prefix = c.data.split("|")[1]
-  team = await asyncio.to_thread(get_all_team_members_sync)
-  emp = next((k for k, _, _ in team if k.startswith(prefix)), prefix)
-  bal = next((v for k, v, _ in team if k == emp), 0.0)
-  hrs = next((h for k, _, h in team if k == emp), 0.0)
-
-  def get_req():
-    for r in spreadsheet.worksheet("Выплаты команде").get_all_values()[1:]:
-      if len(r) >= 3 and r[0].strip() == emp:
-        return r[2].strip().lstrip("'")
-    return "Не указаны"
-
-  reqs = await asyncio.to_thread(get_req)
-  await state.update_data(emp=emp, debt=bal)
-
-  btns = []
-  if bal > 0:
-    btns.append([IBtn(text=f"✅ Оплатить ровно ({fmt_kzt(bal)})", callback_data="pay_exact")])
-    btns.append([IBtn(text="✏️ Оплатить другую сумму (частично / с авансом)", callback_data="pay_custom")])
-
-  btns.append([IBtn(text="🟢 ➕ Выдать аванс (в подотчет)", callback_data="give_advance")])
-  btns.append([IBtn(text="⬅️ Назад к списку", callback_data="adm_paylist")])
-
-  bal_info = (
-      f"💵 <b>Накопленный баланс к оплате:</b> <code>{fmt_kzt(bal)}</code>"
-      if bal > 0
-      else (f"🟢 <b>Аванс / подотчетный остаток:</b> <code>+{fmt_kzt(abs(bal))}</code>" if bal < 0 else "⚪️ <b>Баланс нулевой (0 ₸)</b>")
-  )
-
-  await c.message.edit_text(
-      f"👤 <b>Карточка сотрудника: {emp}</b>\n━━━━━━━━━━━━━━\n"
-      f"{bal_info}\n"
-      f"⏱ <b>Отработано за период:</b> {hrs:.2f} ч.\n\n"
-      f"📋 <b>Реквизиты Kaspi:</b>\n<blockquote><code>{reqs}</code></blockquote>\n"
-      f"<i>Оплата и выдача авансов списываются с «Кассы управляющего»:</i>",
-      reply_markup=IMarkup(inline_keyboard=btns),
-      parse_mode="HTML",
-  )
-
-
-@dp.callback_query(F.data == "give_advance")
-async def cb_give_advance_start(c: types.CallbackQuery, state: FSMContext):
-  if not is_admin(c.from_user.id):
-    return await c.answer("Доступ к финансам только у Главного Администратора (ADMIN_IDS)!", show_alert=True)
-  await c.answer()
-  d = await state.get_data()
-  await state.set_state(Form.advance_amount)
-  kb = IMarkup(inline_keyboard=[[IBtn(text="❌ Отмена", callback_data="cancel_fsm_action")]])
-  await c.message.edit_text(
-      f"➕ <b>Выдача аванса (в подотчет): {d['emp']}</b>\n━━━━━━━━━━━━━━\n"
-      f"Введите сумму аванса числом (например: <code>50000</code> или <code>50 000т</code>):\n\n"
-      f"<i>Сумма спишется с «Кассы управляющего» и зачислится на авансовый баланс сотрудника.</i>",
-      reply_markup=kb, parse_mode="HTML",
-  )
-
-
-@dp.message(Form.advance_amount, F.text)
-async def process_advance_amount(m: types.Message, state: FSMContext):
-  if not is_admin(m.from_user.id):
-    return await state.clear()
-  advance_val = parse_kzt(m.text)
-  if advance_val <= 0:
-    return await m.answer("⚠️ Сумма аванса должна быть больше 0 (например, <code>50000</code>):", parse_mode="HTML")
-
-  d = await state.get_data()
-  emp = d["emp"]
-  await state.clear()
-
-  now_str = now_astana().strftime("%d.%m.%Y")
-  cid = get_chat_id_by_emp_sync(emp)
-  issuer = m.from_user.full_name or "Администратор"
-
-  await asyncio.to_thread(
-      add_operation_sync,
-      now_str, "Прочие расходы", -advance_val, emp,
-      f"Аванс / подотчет (выдал: {issuer})",
-      "К возмещению", None, None, cid,
-  )
-  await asyncio.to_thread(
-      add_admin_cash_entry_sync,
-      now_str, "Выдача подотчета", "Выплаты команде", 0.0, advance_val,
-      f"Аванс сотруднику: {emp}", None,
-  )
-  cash = await asyncio.to_thread(get_admin_cash_summary_sync)
-
-  await m.answer(
-      f"✅ <b>Аванс выдан!</b>\n━━━━━━━━━━━━━━\n"
-      f"👤 Сотрудник: <b>{emp}</b>\n"
-      f"🟢 Авансовый баланс: <b>+{fmt_kzt(advance_val)}</b>\n"
-      f"💼 Списано с кассы управляющего: <b>-{fmt_kzt(advance_val)}</b> (остаток: <b>{fmt_kzt(cash['balance'])}</b>)",
-      reply_markup=IMarkup(inline_keyboard=[[IBtn(text="⬅️ В управление", callback_data="adm_back")]]),
-      parse_mode="HTML",
-  )
-
-
-def settle_payout_sync(emp: str, paid: float, debt: float):
-  ws = spreadsheet.worksheet("Операции")
-  emp_cid = get_chat_id_by_emp_sync(emp)
-  today_str = now_astana().strftime("%d.%m.%Y")
-
-  for idx, r in enumerate(ws.get_all_values()[1:], start=2):
-    if len(r) >= 9 and "к возмещению" in r[8].lower():
-      row_who = r[3].strip().lower()
-      row_cid = str(r[10]).strip() if len(r) > 10 else ""
-      if (emp_cid and row_cid == emp_cid) or (row_who == emp.strip().lower()):
-        ws.update_cell(idx, 9, "Выплачено")
-
-  diff = paid - debt
-  if abs(diff) > 0.01:
-    amt = -diff if diff > 0 else abs(diff)
-    note = (
-        f"Аванс / переплата (оплачено {fmt_kzt(paid)} при балансе {fmt_kzt(debt)})"
-        if diff > 0 else f"Остаток к оплате (переведено {fmt_kzt(paid)} из {fmt_kzt(debt)})"
-    )
-    add_operation_sync(today_str, "Прочие расходы", amt, emp, note, "К возмещению", chat_id=emp_cid)
-
-  if paid > 0:
-    add_admin_cash_entry_sync(
-        today_str, "Выплата сотруднику", "Выплаты команде", 0.0, paid,
-        f"Оплата сотруднику: {emp}", None,
-    )
-
-
-@dp.callback_query(F.data == "pay_exact")
-async def cb_pay_exact(c: types.CallbackQuery, state: FSMContext):
-  if not is_admin(c.from_user.id):
-    return await c.answer("Доступ к финансам только у Главного Администратора (ADMIN_IDS)!", show_alert=True)
-  await c.answer("Провожу оплату с кассы...")
-  d = await state.get_data()
-  await state.clear()
-  await asyncio.to_thread(settle_payout_sync, d["emp"], d["debt"], d["debt"])
-  cash = await asyncio.to_thread(get_admin_cash_summary_sync)
-  await c.message.edit_text(
-      f"✅ <b>Оплачено: {d['emp']} — {fmt_kzt(d['debt'])}!</b>\n"
-      f"💼 Списано с кассы управляющего: <b>-{fmt_kzt(d['debt'])}</b> (остаток: <b>{fmt_kzt(cash['balance'])}</b>)",
-      reply_markup=IMarkup(inline_keyboard=[[IBtn(text="⬅️ В управление", callback_data="adm_back")]]),
-      parse_mode="HTML",
-  )
-
-
-@dp.callback_query(F.data == "pay_custom")
-async def cb_pay_custom(c: types.CallbackQuery, state: FSMContext):
-  if not is_admin(c.from_user.id):
-    return await c.answer("Доступ к финансам только у Главного Администратора (ADMIN_IDS)!", show_alert=True)
-  await c.answer()
-  d = await state.get_data()
-  await state.set_state(Form.custom_payout)
-  kb = IMarkup(inline_keyboard=[[IBtn(text="❌ Отмена", callback_data="cancel_fsm_action")]])
-  await c.message.edit_text(
-      f"👤 <b>{d['emp']}</b> (накопленный баланс: {fmt_kzt(d['debt'])})\n\n"
-      f"💸 <b>Введите фактически оплаченную сумму:</b>\n"
-      f"<blockquote>Вся оплаченная сумма спишется с «Кассы управляющего» (переплата пойдёт в аванс сотрудника).</blockquote>",
-      reply_markup=kb, parse_mode="HTML",
-  )
-
-
-@dp.message(Form.custom_payout, F.text)
-async def process_custom_pay(m: types.Message, state: FSMContext):
-  if not is_admin(m.from_user.id):
-    return await state.clear()
-  paid = parse_kzt(m.text)
-  if paid <= 0:
-    return await m.answer("⚠️ Введите корректную сумму больше 0:")
-
-  d = await state.get_data()
-  await state.clear()
-  await asyncio.to_thread(settle_payout_sync, d["emp"], paid, d["debt"])
-  cash = await asyncio.to_thread(get_admin_cash_summary_sync)
-  diff = paid - d["debt"]
-  extra = f"\n🟢 В аванс сотрудника: <b>+{fmt_kzt(diff)}</b>" if diff > 0 else (f"\n⚠️ Остаток к оплате: <b>{fmt_kzt(abs(diff))}</b>" if diff < 0 else "")
-  await m.answer(
-      f"✅ <b>Оплата проведена!</b>\n👤 {d['emp']} | Оплачено: <b>{fmt_kzt(paid)}</b>{extra}\n"
-      f"💼 Списано с кассы управляющего: <b>-{fmt_kzt(paid)}</b> (остаток: <b>{fmt_kzt(cash['balance'])}</b>)",
-      reply_markup=IMarkup(inline_keyboard=[[IBtn(text="⬅️ В управление", callback_data="adm_back")]]),
-      parse_mode="HTML",
-  )
-
-
-@dp.message(StateFilter(None), F.text & ~F.text.startswith("/") & ~F.text.in_(NAV_BTNS))
-async def catch_requisites_input(m: types.Message):
-  if m.from_user.id not in waiting_reqs:
-    return
-  waiting_reqs.discard(m.from_user.id)
-  name = await get_emp(m.from_user)
-
-  def save_req():
-    ws = spreadsheet.worksheet("Выплаты команде")
-    for idx, val in enumerate(ws.col_values(1), start=1):
-      if val.strip().lower() == name.lower():
-        txt = m.text.strip()
-        ws.update_cell(idx, 3, f"'{txt}" if txt.startswith(("+", "=")) else txt)
-        break
-
-  await asyncio.to_thread(save_req)
-  await m.answer(f"✅ <b>Реквизиты сохранены!</b>\n<blockquote><code>{m.text.strip()}</code></blockquote>", parse_mode="HTML")
-
-
-# =====================================================================
-# 12. ТОЧКА ВХОДА И ЗАПУСК
-# =====================================================================
-
-
-async def main():
-  app = web.Application()
-  app.router.add_get("/", lambda r: web.Response(text="Bot is running!"))
-  runner = web.AppRunner(app)
-  await runner.setup()
-  port = int(os.getenv("PORT") or 8080)
-  await web.TCPSite(runner, "0.0.0.0", port).start()
-
-  try:
-    await bot.delete_webhook(drop_pending_updates=True)
-  except Exception as e:
-    print(f"Webhook drop warning: {e}")
-
-  await asyncio.to_thread(sync_roles_and_formulas)
-  asyncio.create_task(shift_timer_loop())
-  asyncio.create_task(period_report_scheduler_loop())
-  await dp.start_polling(bot, polling_timeout=20)
-
-
-if __name__ == "__main__":
-  asyncio.run(main())
+    return changed_emp
